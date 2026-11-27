@@ -155,11 +155,9 @@ def _trial(config: Config, args: argparse.Namespace) -> int:
     for path in (report_path, key_path):  # refuse now, not after minutes of model calls
         if path.exists() and not args.force:
             return fail(f"{path} already exists; use --force to overwrite")
+    conn = None
     try:  # the trial only reads, so the file is opened read-only
         conn = sqlite3.connect(f"{config.db_path.resolve().as_uri()}?mode=ro", uri=True)
-    except sqlite3.OperationalError:
-        return fail("the music database cannot be opened (check JUKEBOX_DB)")
-    try:
         for song_id in ids:
             try:
                 load_song(conn, song_id)
@@ -175,8 +173,14 @@ def _trial(config: Config, args: argparse.Namespace) -> int:
             conn, ids, models,
             make_client=lambda host, model: llm.GenerateClient(host, model), seed=args.seed,
         )
+    except sqlite3.Error:
+        # Covers a missing, corrupt or old-schema file and a WAL file in a read-only
+        # directory (which only fails at the first query). The message is fixed on
+        # purpose: sqlite's own text can carry the path or SQL.
+        return fail("cannot read the database; check JUKEBOX_DB and that its tables exist")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     write_blind_report(result, report_path, key_path, force=args.force)
     print(f"report: {report_path}")
     print(f"key: {key_path}")

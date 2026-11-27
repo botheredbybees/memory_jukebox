@@ -474,3 +474,83 @@ def test_cli_refuses_to_overwrite_before_calling_any_model(cli, tmp_path, capsys
     assert main(["trial", "--models", MODELS_ARG, "--ids", "1"]) == 2
     assert cli == {}  # no client was even made
     assert (out / "trial-key.json").read_text() == "old"
+
+
+# ---- unreadable databases exit 2 with a fixed message --------------------------
+
+FIXED_DB_MESSAGE = "cannot read the database; check JUKEBOX_DB and that its tables exist"
+
+
+def assert_clean_db_failure(code, capsys, db_path):
+    captured = capsys.readouterr()
+    assert code == 2
+    assert FIXED_DB_MESSAGE in captured.err
+    assert "Traceback" not in captured.err
+    assert str(db_path) not in captured.out + captured.err
+    assert db_path.name not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("content", [b"", os.urandom(4096)], ids=["empty-file", "random-bytes"])
+@pytest.mark.parametrize("extra", [["--ids", "1"], ["--random", "2"]])
+def test_cli_unreadable_database_file_exits_2(cli, tmp_path, monkeypatch, capsys, content, extra):
+    bad = tmp_path / "broken-name-xyz.db"
+    bad.write_bytes(content)
+    monkeypatch.setenv("JUKEBOX_DB", str(bad))
+    assert_clean_db_failure(main(["trial", "--models", MODELS_ARG, *extra]), capsys, bad)
+    assert not (tmp_path / "trial-output").exists()
+
+
+def test_cli_database_without_songs_table_exits_2(cli, tmp_path, monkeypatch, capsys):
+    import sqlite3
+    bare = tmp_path / "bare-name-xyz.db"
+    sqlite3.connect(bare).close()
+    monkeypatch.setenv("JUKEBOX_DB", str(bare))
+    assert_clean_db_failure(main(["trial", "--models", MODELS_ARG, "--ids", "1"]), capsys, bare)
+
+
+def test_cli_database_missing_artists_and_review_tables_exits_2(cli, tmp_path, monkeypatch, capsys):
+    import sqlite3
+    old = tmp_path / "old-name-xyz.db"
+    conn = sqlite3.connect(old)
+    conn.execute("CREATE TABLE songs (song_id INTEGER PRIMARY KEY, title TEXT, artist TEXT, "
+                 "artist_id INTEGER, album_folder TEXT, release_year INTEGER, lyrics TEXT)")
+    conn.execute("INSERT INTO songs (song_id, title, lyrics) VALUES (1, 'Invented', 'words')")
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("JUKEBOX_DB", str(old))
+    assert_clean_db_failure(main(["trial", "--models", MODELS_ARG, "--ids", "1"]), capsys, old)
+
+
+def test_cli_wal_database_in_read_only_directory_exits_2(cli, tmp_path, monkeypatch, capsys):
+    from jukebox.store import open_store
+    if os.geteuid() == 0:
+        pytest.skip("running as root: directory permissions do not apply")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    wal = locked / "wal-name-xyz.db"
+    conn = open_store(wal)
+    conn.execute("INSERT INTO songs (song_id, title, artist, lyrics) "
+                 "VALUES (1, 'Invented', 'Nobody Band', 'words')")
+    conn.commit()
+    conn.close()  # the last close removes the -wal and -shm files
+    for leftover in locked.glob("wal-name-xyz.db-*"):
+        leftover.unlink()
+    os.chmod(locked, 0o555)
+    try:
+        try:
+            probe = (locked / "probe").open("w")
+            probe.close()
+            pytest.skip("directory permissions have no effect here")
+        except PermissionError:
+            pass
+        monkeypatch.setenv("JUKEBOX_DB", str(wal))
+        assert_clean_db_failure(main(["trial", "--models", MODELS_ARG, "--ids", "1"]), capsys, wal)
+    finally:
+        os.chmod(locked, 0o755)
+
+
+def test_cli_programming_error_in_a_client_still_propagates(cli, monkeypatch):
+    monkeypatch.setattr(jukebox.llm, "GenerateClient",
+                        lambda host, model, **kw: FakeModel(model, fail_with=RuntimeError("bug")))
+    with pytest.raises(RuntimeError):
+        main(["trial", "--models", MODELS_ARG, "--ids", "1"])
