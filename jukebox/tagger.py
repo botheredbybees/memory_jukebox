@@ -45,7 +45,7 @@ def load_song(conn: sqlite3.Connection, song_id: int) -> dict:
     return dict(row)
 
 
-def _lyrics_text(song: dict) -> str:
+def lyrics_text(song: dict) -> str:
     """Lyrics with LRC timestamps and metadata tags removed (plain text passes through)."""
     return music_ingest.clean_lrc_text(song.get("lyrics") or "")
 
@@ -55,7 +55,7 @@ def _present(value) -> bool:
 
 
 def tier_for(song: dict) -> int:
-    if _lyrics_text(song):
+    if lyrics_text(song):
         return 1
     if _present(song.get("biography")) or _present(song.get("album_review")):
         return 2
@@ -77,7 +77,7 @@ def build_prompt(song: dict, tier: int) -> str:
         f"Genre: {song.get('genre') or ''}",
     ]
     if tier == 1:
-        lines += ["", "Lyrics:", _lyrics_text(song)[:LYRICS_EXCERPT_CHARS]]
+        lines += ["", "Lyrics:", lyrics_text(song)[:LYRICS_EXCERPT_CHARS]]
     elif tier == 2:
         if _present(song.get("biography")):
             lines += ["", "About the artist:", song["biography"].strip()[:TEXT_EXCERPT_CHARS]]

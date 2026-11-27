@@ -1,0 +1,390 @@
+"""Tests for the service layer. All data is invented; models and photos are fakes."""
+
+import random
+import sqlite3
+
+import pytest
+
+from jukebox.llm import ModelUnavailable, UnusableReply
+from jukebox.match import Weights
+from jukebox.photos import FakePhotoSource, PhotoHit, PhotoSourceUnavailable
+from jukebox.service import (
+    EVENTS,
+    EMBED_DOWN_NOTE,
+    NO_MATCHES_NOTE,
+    PHOTO_DOWN_NOTE,
+    TAGS_APPROXIMATE_NOTE,
+    PickResult,
+    pick_song,
+    record_event,
+    search_songs,
+)
+from jukebox.store import blob_to_vector, tags_for, vector_to_blob
+
+
+class FakeGen:
+    """Stands in for GenerateClient."""
+
+    model = "fake-gen"
+
+    def __init__(self, down=False, unusable=False):
+        self.down = down
+        self.unusable = unusable
+        self.prompts = []
+
+    def generate_json(self, prompt):
+        self.prompts.append(prompt)
+        if self.down:
+            raise ModelUnavailable("down")
+        if self.unusable:
+            raise UnusableReply("no tags")
+        return {"imagery": ["harbour", "lamp"], "themes": ["longing"]}
+
+
+class FakeEmb:
+    """Stands in for EmbedClient."""
+
+    model = "fake-embed"
+
+    def __init__(self, down=False, unusable=False):
+        self.down = down
+        self.unusable = unusable
+        self.texts = []
+
+    def embed(self, text):
+        self.texts.append(text)
+        if self.down:
+            raise ModelUnavailable("down")
+        if self.unusable:
+            raise UnusableReply("no embedding")
+        return [0.1, 0.2, 0.3, 0.4]
+
+
+class RecordingSource:
+    """A photo source that records the requested candidate count."""
+
+    def __init__(self, hits):
+        self.inner = FakePhotoSource(hits)
+        self.requested = []
+
+    def nearest(self, vector, k):
+        self.requested.append(k)
+        return self.inner.nearest(vector, k)
+
+
+class RaisingSource:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def nearest(self, vector, k):
+        raise self.exc
+
+
+def hit(pid, sim=0.9, year=None, tags=("harbour",), desc=""):
+    return PhotoHit(
+        photo_id=pid,
+        rel_path=f"{pid}.jpg",
+        taken_at=None if year is None else f"{year}-06-15T10:00:00",
+        description=desc,
+        tags=list(tags),
+        similarity=sim,
+    )
+
+
+def photos(n=3):
+    return FakePhotoSource([hit(f"p{i}", sim=0.9 - i * 0.1) for i in range(n)])
+
+
+def pick(store, song_id=1, **kw):
+    kw.setdefault("gen", FakeGen())
+    kw.setdefault("emb", FakeEmb())
+    kw.setdefault("source", photos())
+    return pick_song(store, song_id, **kw)
+
+
+def count(store, table):
+    return store.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+# ---- record_event ----------------------------------------------------------
+
+def test_record_event_rejects_unknown_event(store):
+    with pytest.raises(ValueError):
+        record_event(store, 1, "explode")
+    assert count(store, "listen_log") == 0
+
+
+def test_record_event_rejects_unknown_song(store):
+    with pytest.raises(ValueError):
+        record_event(store, 999, "play")
+    assert count(store, "listen_log") == 0
+
+
+def test_events_are_the_agreed_set():
+    assert EVENTS == ("play", "star", "skip", "thumb_up", "thumb_down")
+
+
+def test_record_event_stores_row_with_iso_timestamp(store):
+    record_event(store, 1, "thumb_up", photo_id=42)
+    record_event(store, 2, "play")
+    rows = store.execute(
+        "SELECT at, song_id, event, photo_id FROM listen_log ORDER BY id"
+    ).fetchall()
+    assert [(r[1], r[2], r[3]) for r in rows] == [(1, "thumb_up", "42"), (2, "play", None)]
+    from datetime import datetime
+    stamp = datetime.fromisoformat(rows[0][0])
+    assert stamp.utcoffset().total_seconds() == 0
+
+
+def test_record_event_is_committed(store, tmp_path):
+    record_event(store, 1, "star")
+    other = sqlite3.connect(tmp_path / "music.db")
+    try:
+        assert other.execute("SELECT COUNT(*) FROM listen_log").fetchone()[0] == 1
+    finally:
+        other.close()
+
+
+# ---- search_songs ----------------------------------------------------------
+
+def test_search_songs_matches_artist_case_insensitively(store):
+    found = search_songs(store, "hOLLOW")
+    assert {r["song_id"] for r in found} == {2, 4}
+    assert set(found[0]) == {"song_id", "title", "artist", "album", "release_year", "has_lyrics"}
+
+
+def test_search_songs_matches_title_and_album(store):
+    assert [r["song_id"] for r in search_songs(store, "harbour")] == [1]
+    assert [r["song_id"] for r in search_songs(store, "compilation")] == [5]
+
+
+def test_search_empty_or_whitespace_returns_nothing(store):
+    assert search_songs(store, "") == []
+    assert search_songs(store, "   \t") == []
+
+
+def test_search_like_characters_match_literally(store):
+    store.executemany(
+        "INSERT INTO songs (song_id, title, artist) VALUES (?, ?, ?)",
+        [
+            (10, "50% Off", "A"),
+            (11, "500 Miles", "A"),
+            (12, "a_b", "A"),
+            (13, "axb", "A"),
+            (14, "back\\slash", "A"),
+            (15, "back slash", "A"),
+            (16, "Don't Stop", "A"),
+        ],
+    )
+    store.commit()
+    ids = lambda q: [r["song_id"] for r in search_songs(store, q)]
+    assert ids("50%") == [10]
+    assert ids("%") == [10]
+    assert ids("a_b") == [12]
+    assert ids("_") == [12]
+    assert ids("\\") == [14]
+    assert ids("k\\s") == [14]
+    assert ids("Don't") == [16]
+
+
+def test_search_limit_is_clamped_and_validated(store):
+    store.executemany(
+        "INSERT INTO songs (song_id, title, artist) VALUES (?, ?, 'Many')",
+        [(100 + i, f"Song {i:03d}") for i in range(130)],
+    )
+    store.commit()
+    assert len(search_songs(store, "Many", limit=5)) == 5
+    assert len(search_songs(store, "Many", limit=0)) == 1
+    assert len(search_songs(store, "Many", limit=-7)) == 1
+    assert len(search_songs(store, "Many", limit=10_000)) == 100
+    assert len(search_songs(store, "Many")) == 20
+    for bad in ("5", 2.5, None, True):
+        with pytest.raises(ValueError):
+            search_songs(store, "Many", limit=bad)
+
+
+def test_search_orders_starred_first(store):
+    # Without stars: artist then title. Hollow Pines songs 2 and 4 share an artist.
+    plain = [r["song_id"] for r in search_songs(store, "e")]
+    assert plain == sorted(
+        plain,
+        key=lambda i: tuple(store.execute(
+            "SELECT artist, title FROM songs WHERE song_id = ?", (i,)).fetchone()),
+    )
+    record_event(store, 5, "star")
+    record_event(store, 4, "star")
+    record_event(store, 5, "skip")  # not a star: does not change the order
+    ordered = [r["song_id"] for r in search_songs(store, "e")]
+    assert ordered[:2] == [4, 5]  # most recently starred first
+    assert ordered[2:] == [i for i in plain if i not in (4, 5)]
+    record_event(store, 5, "star")  # starred again, now the most recent
+    assert [r["song_id"] for r in search_songs(store, "e")][:2] == [5, 4]
+
+
+def test_search_has_lyrics_only_for_real_lines(store):
+    store.execute(
+        "UPDATE songs SET lyrics = '[00:01.00]\n[00:05.50]' WHERE song_id = 2"
+    )
+    store.execute(
+        "UPDATE songs SET lyrics = '[00:01.00]First line\n[00:05.50]' WHERE song_id = 5"
+    )
+    store.commit()
+    flags = {r["song_id"]: r["has_lyrics"] for r in search_songs(store, "e", limit=100)}
+    assert flags == {1: True, 2: False, 3: False, 4: False, 5: True}
+    assert all(isinstance(v, bool) for v in flags.values())
+
+
+# ---- pick_song -------------------------------------------------------------
+
+def test_pick_song_tags_and_embeds_on_first_pick_and_caches(store):
+    gen, emb = FakeGen(), FakeEmb()
+    first = pick(store, gen=gen, emb=emb)
+    assert isinstance(first, PickResult)
+    assert first.song == {
+        "song_id": 1, "title": "Harbour Lights", "artist": "The Paper Lanterns",
+        "album": "Slow Tide", "release_year": 1987,
+    }
+    assert first.tier == 1
+    assert first.matches and first.note is None
+    assert (len(gen.prompts), len(emb.texts)) == (1, 1)
+    assert tags_for(store, 1).tier == 1
+    row = store.execute("SELECT vector FROM song_vectors WHERE song_id = 1").fetchone()
+    assert blob_to_vector(row[0]) == pytest.approx([0.1, 0.2, 0.3, 0.4])
+
+    second = pick(store, gen=gen, emb=emb)
+    assert (len(gen.prompts), len(emb.texts)) == (1, 1)  # no new calls
+    assert second.matches and second.tier == 1 and second.note is None
+
+
+def test_pick_song_embeds_when_tags_are_stored_but_no_vector(store):
+    gen, emb = FakeGen(), FakeEmb()
+    pick(store, gen=gen, emb=emb)
+    store.execute("DELETE FROM song_vectors")
+    store.commit()
+    result = pick(store, gen=gen, emb=emb)
+    assert (len(gen.prompts), len(emb.texts)) == (1, 2)
+    assert result.matches
+    assert count(store, "song_vectors") == 1
+
+
+def test_pick_with_no_photos_reports_no_matches(store):
+    result = pick(store, source=FakePhotoSource([]))
+    assert result.matches == []
+    assert result.note == NO_MATCHES_NOTE
+    assert result.note
+
+
+def test_pick_when_model_down_uses_fallback_and_low_confidence(store):
+    emb = FakeEmb()
+    result = pick(store, gen=FakeGen(down=True), emb=emb)
+    assert result.tier == 3
+    assert result.matches
+    assert all(m.confidence == "low" for m in result.matches)
+    assert result.note == TAGS_APPROXIMATE_NOTE
+    assert count(store, "song_tags") == 0
+    assert count(store, "song_vectors") == 0
+    assert len(emb.texts) == 1  # the vector was computed, just not stored
+
+
+def test_pick_when_tag_reply_unusable_also_falls_back(store):
+    result = pick(store, gen=FakeGen(unusable=True))
+    assert result.tier == 3 and result.note == TAGS_APPROXIMATE_NOTE
+    assert count(store, "song_tags") == 0
+
+
+def test_pick_with_stored_tags_has_no_approximate_note(store):
+    pick(store)
+    gen = FakeGen(down=True)
+    result = pick(store, gen=gen)
+    assert gen.prompts == []
+    assert result.note is None
+
+
+@pytest.mark.parametrize("kind", ["down", "unusable"])
+def test_pick_when_embedder_down_returns_note_without_raising(store, kind):
+    result = pick(store, emb=FakeEmb(**{kind: True}))
+    assert result.matches == []
+    assert result.note == EMBED_DOWN_NOTE
+    assert count(store, "song_vectors") == 0
+
+
+def test_pick_when_embedder_down_and_model_down(store):
+    result = pick(store, gen=FakeGen(down=True), emb=FakeEmb(down=True))
+    assert result.matches == [] and result.note == EMBED_DOWN_NOTE
+    assert count(store, "song_tags") == 0
+
+
+def test_pick_with_unreadable_stored_vector_reports_embedder_note(store):
+    pick(store)
+    store.execute("UPDATE song_vectors SET vector = ? WHERE song_id = 1", (b"abc",))
+    store.commit()
+    result = pick(store)
+    assert result.matches == [] and result.note == EMBED_DOWN_NOTE
+
+
+def test_pick_with_non_finite_stored_vector_reports_embedder_note(store):
+    pick(store)
+    store.execute(
+        "UPDATE song_vectors SET vector = ? WHERE song_id = 1",
+        (vector_to_blob([0.1, float("nan")]),),
+    )
+    store.commit()
+    result = pick(store)
+    assert result.matches == [] and result.note == EMBED_DOWN_NOTE
+
+
+def test_pick_when_photo_source_down_returns_photo_note(store):
+    secret = "host=db.invalid password=hunter2"
+    result = pick(store, source=RaisingSource(PhotoSourceUnavailable(secret)))
+    assert result.matches == []
+    assert result.note == PHOTO_DOWN_NOTE
+    assert "invalid" not in result.note and "hunter2" not in result.note
+    assert "://" not in result.note
+
+
+def test_pick_propagates_programming_errors(store):
+    with pytest.raises(RuntimeError):
+        pick(store, source=RaisingSource(RuntimeError("bug")))
+
+
+def test_pick_unknown_song_raises_lookup_error(store):
+    with pytest.raises(LookupError, match="unknown song 999"):
+        pick(store, 999)
+
+
+def test_notes_carry_no_url_host_or_driver_text():
+    for note in (EMBED_DOWN_NOTE, PHOTO_DOWN_NOTE, NO_MATCHES_NOTE, TAGS_APPROXIMATE_NOTE):
+        assert "://" not in note and "psycopg" not in note.lower()
+
+
+def test_pick_passes_k_and_weights_to_the_matcher(store):
+    source = RecordingSource([hit(f"p{i}", sim=0.5, year=1987) for i in range(10)])
+    result = pick(store, source=source, k=3)
+    assert source.requested == [12]  # k * 4
+    assert len(result.matches) == 3
+
+    # Era weight 0 vs a heavy era weight: same photo, different score.
+    src = FakePhotoSource([hit("a", sim=0.5, year=1987)])
+    no_era = pick(store, source=src, weights=Weights(era=0.0, drift=0.0))
+    big_era = pick(store, source=src, weights=Weights(era=1.0, drift=0.0))
+    assert no_era.matches[0].score == pytest.approx(0.5)
+    assert big_era.matches[0].score == pytest.approx(1.5)
+
+
+def test_pick_passes_rng_to_the_matcher(store):
+    src = FakePhotoSource([hit("a", sim=0.5)])
+    w = Weights(drift=1.0, era=0.0)
+    one = pick(store, source=src, weights=w, rng=random.Random(7)).matches[0].score
+    two = pick(store, source=src, weights=w, rng=random.Random(7)).matches[0].score
+    assert one == two == pytest.approx(0.5 + random.Random(7).random())
+
+
+def test_pick_passes_release_year_and_album_to_the_matcher(store):
+    w = Weights(similarity=0.0, era=1.0, drift=0.0)
+    src = FakePhotoSource([hit("a", sim=0.5, year=1992)])
+    # Song 5: year 1992 on "Now Hits Compilation": probable compilation, no era bonus.
+    assert pick(store, 5, source=src, weights=w).matches[0].score == pytest.approx(0.0)
+    # Song 2: year 1994, a normal album: the era bonus applies.
+    assert pick(store, 2, source=src, weights=w).matches[0].score > 0.9
+    # Song 3: no release year: no era bonus.
+    assert pick(store, 3, source=src, weights=w).matches[0].score == pytest.approx(0.0)

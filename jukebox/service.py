@@ -1,0 +1,144 @@
+"""Service layer: pick a song's photos, search songs, and keep the listening log.
+
+Everything the web layer needs sits here, so it can stay thin. The only writes
+are to the jukebox SQLite file: tags and vectors (through the tagger and the
+embedder) and listen_log rows. This module never logs or prints.
+"""
+
+import random
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from jukebox.embed import embed_song, song_text
+from jukebox.llm import EmbedClient, GenerateClient, ModelUnavailable, UnusableReply, validate_vector
+from jukebox.match import Match, Weights, match_song
+from jukebox.photos import PhotoSource, PhotoSourceUnavailable
+from jukebox.store import blob_to_vector, tags_for
+from jukebox.tagger import ensure_tags, load_song, lyrics_text
+
+EVENTS = ("play", "star", "skip", "thumb_up", "thumb_down")
+MIN_LIMIT, MAX_LIMIT = 1, 100
+
+# Fixed wording: no URL, host or driver text ever reaches a page through a note.
+EMBED_DOWN_NOTE = "The embedding service is unavailable, so no photos could be matched."
+PHOTO_DOWN_NOTE = "The photo database is unavailable."
+NO_MATCHES_NOTE = "No photos matched this song."
+TAGS_APPROXIMATE_NOTE = "Tags are approximate because the language model was unavailable."
+
+
+@dataclass
+class PickResult:
+    song: dict  # song_id, title, artist, album, release_year
+    tier: int | None  # the tags' tier; 3 for the transient fallback tags
+    matches: list[Match]
+    note: str | None  # why the list is empty or approximate; None when all is well
+
+
+def record_event(conn: sqlite3.Connection, song_id: int, event: str,
+                 photo_id: str | None = None) -> None:
+    """Append one row to listen_log. ValueError for an unknown event or song."""
+    if event not in EVENTS:
+        raise ValueError(f"unknown event {event!r}")
+    if conn.execute("SELECT 1 FROM songs WHERE song_id = ?", (song_id,)).fetchone() is None:
+        raise ValueError(f"unknown song {song_id}")
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with conn:
+        conn.execute(
+            "INSERT INTO listen_log (at, song_id, event, photo_id) VALUES (?, ?, ?, ?)",
+            (at, song_id, event, None if photo_id is None else str(photo_id)),
+        )
+
+
+def _like_pattern(text: str) -> str:
+    """A LIKE pattern matching `text` literally, anywhere (use with ESCAPE '\\')."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def search_songs(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
+    """Songs whose title, artist or album contains `q` (case-insensitive, literal).
+
+    Starred songs come first, most recently starred first, then artist and title.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer")
+    limit = max(MIN_LIMIT, min(MAX_LIMIT, limit))
+    q = q.strip()
+    if not q:
+        return []
+    pattern = _like_pattern(q)
+    rows = conn.execute(
+        "SELECT s.song_id, s.title, s.artist, s.album, s.release_year, s.lyrics, "
+        "  (SELECT MAX(l.id) FROM listen_log l "
+        "   WHERE l.song_id = s.song_id AND l.event = 'star') AS last_star "
+        "FROM songs s "
+        "WHERE s.title LIKE :pat ESCAPE '\\' OR s.artist LIKE :pat ESCAPE '\\' "
+        "   OR s.album LIKE :pat ESCAPE '\\' "
+        "ORDER BY last_star IS NULL, last_star DESC, "
+        "         s.artist COLLATE NOCASE, s.title COLLATE NOCASE, s.song_id "
+        "LIMIT :lim",
+        {"pat": pattern, "lim": limit},
+    ).fetchall()
+    return [
+        {
+            "song_id": song_id, "title": title, "artist": artist, "album": album,
+            "release_year": year,
+            "has_lyrics": bool(lyrics_text({"lyrics": lyrics})),
+        }
+        for song_id, title, artist, album, year, lyrics, _ in rows
+    ]
+
+
+def _stored_vector(conn: sqlite3.Connection, song_id: int) -> list[float] | None:
+    """The stored vector, None if there is no row, UnusableReply if the row is unreadable."""
+    row = conn.execute("SELECT vector FROM song_vectors WHERE song_id = ?", (song_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        return validate_vector(blob_to_vector(row[0]))
+    except (TypeError, ValueError) as exc:  # a NULL or truncated blob
+        raise UnusableReply(f"song {song_id}: stored vector is unreadable") from exc
+
+
+def _song_vector(conn, song_id, song, tags, emb: EmbedClient, transient: bool) -> list[float]:
+    if transient:  # fallback tags are never stored, so neither is their vector
+        return validate_vector(emb.embed(song_text(song, tags)))
+    vector = _stored_vector(conn, song_id)
+    if vector is None:
+        embed_song(conn, song_id, emb)
+        vector = _stored_vector(conn, song_id)
+    return vector
+
+
+def pick_song(conn: sqlite3.Connection, song_id: int, *, gen: GenerateClient,
+              emb: EmbedClient, source: PhotoSource, weights: Weights = Weights(),
+              k: int = 12, rng: random.Random | None = None) -> PickResult:
+    """Tag and embed the song if needed, then match it to photos.
+
+    Outages never raise: they come back as an empty match list and a note.
+    Unknown songs raise LookupError; any other error is a bug and propagates.
+    """
+    try:
+        song = load_song(conn, song_id)
+    except KeyError:
+        raise LookupError(f"unknown song {song_id}") from None
+    summary = {key: song[key] for key in ("song_id", "title", "artist", "album", "release_year")}
+
+    tags = ensure_tags(conn, song_id, gen)
+    stored = tags_for(conn, song_id)
+    transient = not (stored.imagery or stored.themes)
+    tier = tags.tier
+
+    try:
+        vector = _song_vector(conn, song_id, song, tags, emb, transient)
+    except ModelUnavailable:  # includes UnusableReply
+        return PickResult(summary, tier, [], EMBED_DOWN_NOTE)
+    try:
+        matches = match_song(vector, tags, song["release_year"], source,
+                             album=song["album"], weights=weights, k=k, rng=rng)
+    except PhotoSourceUnavailable:
+        return PickResult(summary, tier, [], PHOTO_DOWN_NOTE)
+    if not matches:
+        return PickResult(summary, tier, [], NO_MATCHES_NOTE)
+    return PickResult(summary, tier, matches, TAGS_APPROXIMATE_NOTE if transient else None)
