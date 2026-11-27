@@ -22,7 +22,7 @@
   let timer = null;
   let pickToken = 0;           // lets a slow reply for an older pick be ignored
   let votes = {};              // photo_id -> "thumb_up" | "thumb_down", this song only
-  let picking = false;         // a pick request is in flight: other clicks are ignored
+  let pickFailed = false;      // the last pick request for songId failed, so a click retries it
   let audioFailed = false;     // this song's audio did not load, so it never played
   let serverNote = "";         // the note that came with the photos
 
@@ -86,24 +86,25 @@
 
   // ---- picking a song -------------------------------------------------------
 
-  async function pick(song) {
-    // Clicking the song already loaded, or any song while a pick is in flight, does nothing.
-    if (picking || song.song_id === songId) return;
-    picking = true;
-    try {
-      await loadSong(song);
-    } finally {
-      picking = false;
-    }
+  // Clicking the song already loaded does nothing, unless its pick or its audio failed:
+  // then the click retries it. A different song is always accepted, even while a slow
+  // pick is in flight: pickToken makes the late reply for the older pick harmless.
+  function pick(song) {
+    const same = song.song_id === songId;
+    if (same && !pickFailed && !audioFailed) return;
+    return loadSong(song, same);
   }
 
-  async function loadSong(song) {
-    // A song whose audio never loaded was not played, so it cannot be skipped.
-    if (songId !== null && !audioFailed && !audio.ended && audio.currentTime < SKIP_BEFORE_S) log("skip");
-    audioFailed = false;
+  async function loadSong(song, retry) {
+    // A song whose audio never loaded was not played, so it cannot be skipped. A retry
+    // of the same song is not a skip, and keeps playing if its audio is fine.
+    const restartAudio = !retry || audioFailed;
+    if (!retry && songId !== null && !audioFailed && !audio.ended && audio.currentTime < SKIP_BEFORE_S) log("skip");
+    if (restartAudio) audioFailed = false;
     stopReel();
     const token = ++pickToken;
     songId = song.song_id;
+    pickFailed = false;
     votes = {};
     matches = [];
     showError("");
@@ -113,16 +114,23 @@
     $("song-by").textContent = [song.artist, song.album].filter(Boolean).join(" / ");
     $("reel").hidden = true;
     $("star").hidden = false;
-    $("star").setAttribute("aria-pressed", "false");
-    audio.src = base + "api/audio/" + encodeURIComponent(song.song_id);
-    audio.play().catch(() => {});  // the browser may wait for a tap: the controls are right there
-    log("play");
+    if (!retry) $("star").setAttribute("aria-pressed", "false");
+    if (restartAudio) {
+      audio.src = base + "api/audio/" + encodeURIComponent(song.song_id);
+      audio.play().catch(() => {});  // the browser may wait for a tap: the controls are right there
+      log("play");
+    }
 
     let data;
     try {
       data = await api("api/pick", { song_id: song.song_id });
     } catch (e) {
-      if (token === pickToken) { serverNote = ""; renderNote(); showError("No photos: " + e.message); }
+      if (token === pickToken) {  // not a superseded pick: its failure is no one's business now
+        pickFailed = true;
+        serverNote = "";
+        renderNote();
+        showError("No photos: " + e.message);
+      }
       return;
     }
     if (token !== pickToken) return;  // another song was picked meanwhile

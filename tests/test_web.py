@@ -692,9 +692,28 @@ def test_js_has_no_hard_coded_mount_path():
 def test_js_guards_repeat_picks_and_handles_audio_errors():
     text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
     assert "song.song_id === songId" in text  # re-picking the loaded song does nothing
-    assert "if (picking" in text and "finally" in text  # one pick in flight at a time
     assert 'audio.addEventListener("error"' in text  # a failed audio load is noticed
     assert "!audioFailed" in text  # and the failed song is not logged as skipped
+
+
+def test_js_lets_a_different_song_through_while_a_pick_is_in_flight():
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    assert "picking =" not in text and "if (picking" not in text  # no guard ignoring all clicks
+    assert "++pickToken" in text and "token !== pickToken" in text  # the stale reply is dropped
+    assert text.count("token === pickToken") == 1  # a stale failure is not shown either
+
+
+def test_js_same_song_click_retries_only_after_a_failure():
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    assert "same && !pickFailed && !audioFailed" in text  # a good load is a no-op
+    assert "pickFailed = true" in text  # a failed pick makes the next click a retry
+    assert "const restartAudio = !retry || audioFailed" in text  # a retry keeps good audio playing
+
+
+def test_note_element_is_announced_to_screen_readers():
+    html = (PACKAGE / "templates" / "jukebox.html").read_text(encoding="utf-8")
+    note = re.search(r'<p id="note"[^>]*>', html).group(0)
+    assert 'aria-live="polite"' in note and 'role="status"' in note
 
 
 def test_front_end_files_stay_small():

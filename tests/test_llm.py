@@ -61,10 +61,10 @@ def test_parse_json_reply_raises_value_error_without_an_object(text):
 
 def test_generate_json_returns_parsed_object():
     post = RecordingPost(FakeResponse({"response": '```json\n{"imagery": ["sea"]}\n```'}))
-    client = GenerateClient("http://model.test:1234/", "m1", post=post, timeout=7)
+    client = GenerateClient("http://model.test:1234/", "m1", post=post, timeout=(2, 7))
     assert client.generate_json("hi") == {"imagery": ["sea"]}
     assert post.calls[0]["url"] == "http://model.test:1234/api/generate"
-    assert post.calls[0]["timeout"] == 7
+    assert post.calls[0]["timeout"] == (2, 7)
 
 
 def test_generate_json_raises_model_unavailable_on_connection_error():
@@ -113,12 +113,12 @@ def test_generate_json_sends_think_false():
 
 def test_embed_sends_text_unchanged_and_returns_first_vector():
     post = RecordingPost(FakeResponse({"embeddings": [[0.5, 0.25], [9.0, 9.0]]}))
-    client = EmbedClient("model.test:1234", "embedder", post=post, timeout=3)
+    client = EmbedClient("model.test:1234", "embedder", post=post, timeout=(1, 3))
     assert client.embed("a quiet harbour") == [0.5, 0.25]
     call = post.calls[0]
     assert call["url"] == "http://model.test:1234/api/embed"
     assert call["json"] == {"model": "embedder", "input": ["a quiet harbour"]}
-    assert call["timeout"] == 3
+    assert call["timeout"] == (1, 3)
 
 
 @pytest.mark.parametrize(
@@ -233,3 +233,18 @@ def test_embed_returns_floats():
     post = RecordingPost(FakeResponse({"embeddings": [[1, 2]]}))
     out = EmbedClient("http://model.test", "embedder", post=post).embed("x")
     assert out == [1.0, 2.0] and all(type(x) is float for x in out)
+
+
+def test_default_timeouts_are_short_to_connect_and_long_to_read():
+    gen_post = RecordingPost(FakeResponse({"response": "{}"}))
+    GenerateClient("model.test", "m", post=gen_post).generate_json("hi")
+    assert gen_post.calls[0]["timeout"] == (5, 120)
+    emb_post = RecordingPost(FakeResponse({"embeddings": [[0.5]]}))
+    EmbedClient("model.test", "m", post=emb_post).embed("hi")
+    assert emb_post.calls[0]["timeout"] == (5, 60)
+
+
+def test_a_plain_number_is_still_accepted_as_a_timeout():
+    post = RecordingPost(FakeResponse({"response": "{}"}))
+    GenerateClient("model.test", "m", post=post, timeout=9.5).generate_json("hi")
+    assert post.calls[0]["timeout"] == 9.5

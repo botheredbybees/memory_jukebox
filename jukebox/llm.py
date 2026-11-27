@@ -78,7 +78,7 @@ def _base_url(host: str) -> str:
     return host if "://" in host else f"http://{host}"
 
 
-def _post_json(post, url: str, body: dict, timeout: float) -> dict:
+def _post_json(post, url: str, body: dict, timeout: float | tuple[float, float]) -> dict:
     """POST and return the JSON body, turning every failure into ModelUnavailable."""
     try:
         response = post(url, json=body, timeout=timeout)
@@ -91,8 +91,15 @@ def _post_json(post, url: str, body: dict, timeout: float) -> dict:
     return payload
 
 
+# (connect, read) seconds: an unreachable server fails within seconds, while a busy
+# one still has the time to answer. A plain number is also accepted, as in `requests`.
+GENERATE_TIMEOUT = (5, 120)
+EMBED_TIMEOUT = (5, 60)
+
+
 class GenerateClient:
-    def __init__(self, host: str, model: str, *, post=requests.post, timeout: float = 120):
+    def __init__(self, host: str, model: str, *, post=requests.post,
+                 timeout: float | tuple[float, float] = GENERATE_TIMEOUT):
         self.url = f"{_base_url(host)}/api/generate"
         self.model = model
         self._post = post
@@ -111,7 +118,8 @@ class GenerateClient:
 
 
 class EmbedClient:
-    def __init__(self, host: str, model: str, *, post=requests.post, timeout: float = 60):
+    def __init__(self, host: str, model: str, *, post=requests.post,
+                 timeout: float | tuple[float, float] = EMBED_TIMEOUT):
         self.url = f"{_base_url(host)}/api/embed"
         self.model = model
         self._post = post
