@@ -51,7 +51,7 @@ def _albums(config: Config, args: argparse.Namespace) -> int:
 def _tag(config: Config, args: argparse.Namespace) -> int:
     from jukebox import llm
     from jukebox.store import open_store
-    from jukebox.tagger import run_batch
+    from jukebox.tagger import UNUSABLE_STREAK_LIMIT, run_batch
 
     client = llm.GenerateClient(config.need("gen_host"), config.need("gen_model"))
     conn = open_store(config.db_path)
@@ -60,12 +60,20 @@ def _tag(config: Config, args: argparse.Namespace) -> int:
     finally:
         conn.close()
     print(
-        f"tagged: processed {stats.processed}, skipped {stats.skipped} already tagged"
+        f"tagged: processed {stats.processed}, skipped {stats.skipped} already tagged, "
+        f"unusable {stats.unusable}"
     )
     if stats.stopped_unavailable:
         print(
-            "jukebox: the model is unavailable, so tagging stopped early "
-            "(tags written so far are kept; run it again to resume)",
+            f"jukebox: model server unavailable, so tagging stopped early ({stats.last_error}); "
+            "tags written so far are kept, run it again to resume",
+            file=sys.stderr,
+        )
+        return 3
+    if stats.stopped_unusable:
+        print(
+            f"jukebox: {UNUSABLE_STREAK_LIMIT} unusable replies in a row, so tagging stopped "
+            f"(last: {stats.last_error}); check the model and prompt",
             file=sys.stderr,
         )
         return 3

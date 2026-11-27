@@ -3,7 +3,13 @@
 import pytest
 import requests
 
-from jukebox.llm import EmbedClient, GenerateClient, ModelUnavailable, parse_json_reply
+from jukebox.llm import (
+    EmbedClient,
+    GenerateClient,
+    ModelUnavailable,
+    UnusableReply,
+    parse_json_reply,
+)
 
 
 class FakeResponse:
@@ -127,3 +133,35 @@ def test_embed_raises_model_unavailable_on_every_failure(response, error):
     post = RecordingPost(response, error)
     with pytest.raises(ModelUnavailable):
         EmbedClient("http://model.test", "embedder", post=post).embed("x")
+
+
+def test_unusable_reply_is_a_model_unavailable():
+    assert issubclass(UnusableReply, ModelUnavailable)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"response": "no json at all"}, {"response": 42}, {"unexpected": 1}],
+)
+def test_generate_json_raises_unusable_reply_for_a_bad_reply(payload):
+    post = RecordingPost(FakeResponse(payload))
+    with pytest.raises(UnusableReply) as excinfo:
+        GenerateClient("http://model.test", "m1", post=post).generate_json("hi")
+    assert "model.test" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "response, error",
+    [
+        (None, requests.ConnectionError("refused")),
+        (None, requests.Timeout("slow")),
+        (FakeResponse(status_code=503), None),
+        (FakeResponse(status_code=404), None),
+    ],
+)
+def test_real_outages_raise_plain_model_unavailable(response, error):
+    post = RecordingPost(response, error)
+    with pytest.raises(ModelUnavailable) as excinfo:
+        GenerateClient("http://model.test", "m1", post=post).generate_json("hi")
+    assert not isinstance(excinfo.value, UnusableReply)
+    assert "model.test" not in str(excinfo.value)

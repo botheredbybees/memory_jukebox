@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import music_ingest
-from jukebox.llm import GenerateClient, ModelUnavailable
+from jukebox.llm import GenerateClient, ModelUnavailable, UnusableReply
 from jukebox.store import SongTags, tags_for
 
 MAX_TAGS = 8
@@ -13,13 +13,17 @@ MAX_TAG_LENGTH = 40
 LYRICS_EXCERPT_CHARS = 1200
 TEXT_EXCERPT_CHARS = 1200
 PRIME_YEARS = (1971, 1991)
+UNUSABLE_STREAK_LIMIT = 10  # consecutive unusable replies that stop a batch
 
 
 @dataclass
 class BatchStats:
     processed: int = 0
     skipped: int = 0  # songs passed over because they already have tags
-    stopped_unavailable: bool = False
+    unusable: int = 0  # songs whose reply was unusable; they stay untagged and are retried next run
+    stopped_unavailable: bool = False  # the model server could not be reached
+    stopped_unusable: bool = False  # UNUSABLE_STREAK_LIMIT unusable replies in a row
+    last_error: str | None = None
 
 
 def load_song(conn: sqlite3.Connection, song_id: int) -> dict:
@@ -105,7 +109,7 @@ def tag_song(conn: sqlite3.Connection, song_id: int, client: GenerateClient) -> 
     tier = tier_for(song)
     imagery, themes = parse_tags(client.generate_json(build_prompt(song, tier)))
     if not imagery and not themes:
-        raise ModelUnavailable(f"song {song_id}: model returned no usable tags")
+        raise UnusableReply(f"song {song_id}: model returned no usable tags")
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     rows = [(song_id, "imagery", t, tier, client.model, now) for t in imagery]
     rows += [(song_id, "theme", t, tier, client.model, now) for t in themes]
@@ -147,7 +151,9 @@ def run_batch(conn: sqlite3.Connection, client: GenerateClient, *,
               limit: int | None = None) -> BatchStats:
     """Tag tier 1 songs that have no tags yet, most significant first.
 
-    Stops at the first ModelUnavailable; a later run resumes where this one stopped.
+    A real outage (ModelUnavailable) stops the batch at once; a later run resumes.
+    One unusable reply skips that song only; UNUSABLE_STREAK_LIMIT in a row stops
+    the batch, which points at a wrongly configured model rather than a bad song.
     """
     stats = BatchStats()
     lo, hi = PRIME_YEARS
@@ -158,6 +164,7 @@ def run_batch(conn: sqlite3.Connection, client: GenerateClient, *,
             (lo, hi),
         )
     ]
+    streak = 0
     for song_id in song_ids:
         if limit is not None and stats.processed >= limit:
             break
@@ -168,8 +175,18 @@ def run_batch(conn: sqlite3.Connection, client: GenerateClient, *,
             continue
         try:
             tag_song(conn, song_id, client)
-        except ModelUnavailable:
+        except UnusableReply as exc:
+            stats.unusable += 1
+            stats.last_error = f"{type(exc).__name__}: {exc}"
+            streak += 1
+            if streak >= UNUSABLE_STREAK_LIMIT:
+                stats.stopped_unusable = True
+                break
+            continue
+        except ModelUnavailable as exc:
             stats.stopped_unavailable = True
+            stats.last_error = f"{type(exc).__name__}: {exc}"
             break
+        streak = 0
         stats.processed += 1
     return stats

@@ -13,6 +13,15 @@ class ModelUnavailable(Exception):
     """The model server could not give a usable answer."""
 
 
+class UnusableReply(ModelUnavailable):
+    """The server answered, but the reply cannot be used (no JSON object, no tags).
+
+    A kind of ModelUnavailable, so callers that only care about "no tags from
+    the model" need not tell them apart; a batch can, because one bad reply is
+    not an outage.
+    """
+
+
 _FENCE = re.compile(r"```[A-Za-z]*")
 
 
@@ -48,9 +57,9 @@ def _post_json(post, url: str, body: dict, timeout: float) -> dict:
         response.raise_for_status()
         payload = response.json()
     except (requests.RequestException, ValueError) as exc:
-        raise ModelUnavailable(f"{url}: {exc}") from exc
+        raise ModelUnavailable(f"request failed ({type(exc).__name__})") from exc
     if not isinstance(payload, dict):
-        raise ModelUnavailable(f"{url}: reply is not a JSON object")
+        raise ModelUnavailable("reply is not a JSON object")
     return payload
 
 
@@ -66,11 +75,11 @@ class GenerateClient:
         payload = _post_json(self._post, self.url, body, self._timeout)
         text = payload.get("response")
         if not isinstance(text, str):
-            raise ModelUnavailable(f"{self.url}: reply has no response text")
+            raise UnusableReply("reply has no response text")
         try:
             return parse_json_reply(text)
         except ValueError as exc:
-            raise ModelUnavailable(f"{self.url}: unusable reply: {exc}") from exc
+            raise UnusableReply(f"reply has no JSON object ({exc})") from exc
 
 
 class EmbedClient:
@@ -85,5 +94,5 @@ class EmbedClient:
         payload = _post_json(self._post, self.url, {"model": self.model, "input": [text]}, self._timeout)
         embeddings = payload.get("embeddings")
         if not isinstance(embeddings, list) or not embeddings or not isinstance(embeddings[0], list):
-            raise ModelUnavailable(f"{self.url}: reply has no embedding")
+            raise ModelUnavailable("reply has no embedding")
         return embeddings[0]

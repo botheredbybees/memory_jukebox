@@ -3,7 +3,7 @@
 import pytest
 
 from jukebox.__main__ import main
-from jukebox.llm import ModelUnavailable
+from jukebox.llm import ModelUnavailable, UnusableReply
 from jukebox.store import tags_for
 from jukebox.tagger import (
     build_prompt,
@@ -22,16 +22,22 @@ class FakeClient:
 
     model = "fake-model"
 
-    def __init__(self, reply=None, fail_on=(), always_fail=False):
+    def __init__(self, reply=None, fail_on=(), always_fail=False, empty_on=(),
+                 always_empty=False):
         self.reply = reply or {"imagery": ["Harbour", "lamp"], "themes": ["longing"]}
         self.fail_on = set(fail_on)
         self.always_fail = always_fail
+        self.empty_on = set(empty_on)  # 1-based call numbers that return empty tag lists
+        self.always_empty = always_empty
         self.prompts = []
 
     def generate_json(self, prompt):
         self.prompts.append(prompt)
-        if self.always_fail or len(self.prompts) in self.fail_on:
+        n = len(self.prompts)
+        if self.always_fail or n in self.fail_on:
             raise ModelUnavailable("down")
+        if self.always_empty or n in self.empty_on:
+            return {}
         return self.reply
 
 
@@ -174,8 +180,9 @@ def test_tag_song_stores_tier_and_model(store):
 
 
 def test_tag_song_with_unusable_reply_raises_and_stores_nothing(store):
-    with pytest.raises(ModelUnavailable):
+    with pytest.raises(UnusableReply) as excinfo:
         tag_song(store, 1, FakeClient(reply={"imagery": [], "themes": []}))
+    assert isinstance(excinfo.value, ModelUnavailable)
     assert store.execute("SELECT COUNT(*) FROM song_tags").fetchone()[0] == 0
 
 
@@ -268,6 +275,61 @@ def test_batch_only_tags_tier_1_and_skips_tagged_songs(store):
     assert {r[0] for r in store.execute("SELECT DISTINCT song_id FROM song_tags")} == {1}
 
 
+def test_batch_continues_past_an_unusable_reply_and_does_not_wedge(store):
+    for sid in (10, 11, 12):
+        add_song(store, sid, lyrics="x", score=float(sid))
+    client = FakeClient(empty_on={2})  # second song tried (11) gets {}
+    first = run_batch(store, client)
+    assert first.unusable == 1
+    assert first.processed == 3  # 12, 10 and the fixture's song 1
+    assert first.stopped_unavailable is False and first.stopped_unusable is False
+    assert first.last_error and "UnusableReply" in first.last_error
+    tagged = {r[0] for r in store.execute("SELECT DISTINCT song_id FROM song_tags")}
+    assert tagged == {1, 10, 12}
+    # A second run retries the bad song once, it fails again, and nothing else is blocked.
+    second = run_batch(store, FakeClient(always_empty=True))
+    assert second.unusable == 1
+    assert second.processed == 0
+    assert second.stopped_unusable is False
+    # And once the model answers properly the bad song is finally tagged.
+    third = run_batch(store, FakeClient())
+    assert third.processed == 1 and third.unusable == 0
+    assert 11 in {r[0] for r in store.execute("SELECT DISTINCT song_id FROM song_tags")}
+
+
+def test_batch_stops_after_ten_consecutive_unusable_replies(store):
+    for sid in range(10, 22):
+        add_song(store, sid, lyrics="x", score=float(sid))
+    client = FakeClient(always_empty=True)
+    stats = run_batch(store, client)
+    assert stats.stopped_unusable is True
+    assert stats.stopped_unavailable is False
+    assert stats.unusable == 10
+    assert len(client.prompts) == 10
+    assert stats.processed == 0
+
+
+def test_unusable_streak_resets_after_a_success(store):
+    for sid in range(10, 30):
+        add_song(store, sid, lyrics="x", score=float(sid))
+    bad = {n for n in range(1, 21) if n % 10 != 0}  # 9 bad, 1 good, repeating
+    stats = run_batch(store, FakeClient(empty_on=bad))
+    assert stats.stopped_unusable is False
+    assert stats.processed >= 2
+
+
+def test_batch_stops_immediately_on_a_real_outage(store):
+    for sid in (10, 11, 12):
+        add_song(store, sid, lyrics="x", score=float(sid))
+    client = FakeClient(always_fail=True)
+    stats = run_batch(store, client)
+    assert stats.stopped_unavailable is True
+    assert stats.stopped_unusable is False
+    assert stats.unusable == 0
+    assert len(client.prompts) == 1
+    assert stats.last_error and "down" in stats.last_error
+
+
 # ---- CLI ---------------------------------------------------------------------
 
 @pytest.fixture
@@ -294,8 +356,35 @@ def test_tag_command_exits_3_when_model_unavailable(cli_env, monkeypatch, capsys
     )
     assert main(["tag"]) == 3
     captured = capsys.readouterr()
-    assert "model" in captured.err and "unavailable" in captured.err
+    assert "model server unavailable" in captured.err
+    assert "ModelUnavailable: down" in captured.err
     assert "run it again" in captured.err
+
+
+def test_tag_command_exits_3_after_ten_unusable_replies_with_distinct_message(
+        cli_env, monkeypatch, capsys):
+    import jukebox.llm
+
+    for sid in range(10, 22):
+        add_song(cli_env, sid, lyrics="x")
+    monkeypatch.setattr(
+        jukebox.llm, "GenerateClient", lambda host, model, **kw: FakeClient(always_empty=True)
+    )
+    assert main(["tag"]) == 3
+    captured = capsys.readouterr()
+    assert "10 unusable replies in a row" in captured.err
+    assert "model server unavailable" not in captured.err
+    assert "unusable 10" in captured.out
+
+
+def test_tag_command_reports_unusable_count_and_returns_0(cli_env, monkeypatch, capsys):
+    import jukebox.llm
+
+    clients = FakeClient(empty_on={1})
+    monkeypatch.setattr(jukebox.llm, "GenerateClient", lambda host, model, **kw: clients)
+    add_song(cli_env, 10, lyrics="x", score=5.0)
+    assert main(["tag"]) == 0
+    assert "unusable 1" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("missing", ["JUKEBOX_GEN_HOST", "JUKEBOX_GEN_MODEL"])
