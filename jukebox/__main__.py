@@ -15,15 +15,28 @@ def _inspect_photos(config: Config) -> int:
 
 
 def _albums(config: Config) -> int:
-    from jukebox.albums import load_album_reviews
+    from jukebox.albums import AlbumStats, load_album_reviews
     from jukebox.store import open_store
 
+    stats = AlbumStats()
     conn = open_store(config.db_path)
     try:
-        added = load_album_reviews(conn)
+        load_album_reviews(conn, stats=stats)
     finally:
         conn.close()
-    print(f"added {added} album reviews")
+    print(
+        f"albums attempted {stats.attempted}: added {stats.added}, "
+        f"missing file {stats.missing_file}, "
+        f"unparseable {stats.unparseable_or_wrong_root}, "
+        f"no review text {stats.no_review_text}"
+    )
+    if stats.attempted > 0 and stats.added == 0 and stats.missing_file == stats.attempted:
+        print(
+            "jukebox: none of the album.nfo paths in the index exist on this machine "
+            "(likely a wrong mount or path)",
+            file=sys.stderr,
+        )
+        return 2
     return 0
 
 

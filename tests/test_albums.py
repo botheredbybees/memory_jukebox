@@ -3,7 +3,7 @@
 import pytest
 
 from jukebox.__main__ import main
-from jukebox.albums import load_album_reviews, parse_review
+from jukebox.albums import AlbumStats, load_album_reviews, parse_review
 from jukebox.store import open_store
 
 
@@ -156,9 +156,72 @@ def test_albums_command_reports_rows_added(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("JUKEBOX_DB", str(db))
 
     assert main(["albums"]) == 0
-    assert "added 1 album review" in capsys.readouterr().out
+    assert capsys.readouterr().out.strip() == (
+        "albums attempted 1: added 1, missing file 0, unparseable 0, no review text 0"
+    )
     assert main(["albums"]) == 0
-    assert "added 0 album review" in capsys.readouterr().out
+    assert capsys.readouterr().out.strip() == (
+        "albums attempted 0: added 0, missing file 0, unparseable 0, no review text 0"
+    )
+
+
+def test_load_album_reviews_fills_in_stats(store, tmp_path):
+    good = write_nfo(tmp_path / "good.nfo", album_xml(review="Good review."))
+    broken = write_nfo(tmp_path / "broken.nfo", "<album><review>oops")
+    wrong_root = write_nfo(tmp_path / "root.nfo", album_xml(review="Text.", root="artist"))
+    empty = write_nfo(tmp_path / "empty.nfo", album_xml(review="", outline=""))
+    add_song(store, 11, "Album Missing", tmp_path / "does-not-exist.nfo")
+    add_song(store, 12, "Album Broken", broken)
+    add_song(store, 13, "Album Wrong Root", wrong_root)
+    add_song(store, 14, "Album Empty", empty)
+    add_song(store, 15, "Album Good", good)
+
+    stats = AlbumStats()
+    assert load_album_reviews(store, stats=stats) == 1
+    assert stats == AlbumStats(
+        attempted=5,
+        added=1,
+        missing_file=1,
+        unparseable_or_wrong_root=2,
+        no_review_text=1,
+    )
+
+
+def test_albums_command_prints_every_count(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "music.db"
+    good = write_nfo(tmp_path / "good.nfo", album_xml(review="Good review."))
+    broken = write_nfo(tmp_path / "broken.nfo", "<album><review>oops")
+    empty = write_nfo(tmp_path / "empty.nfo", album_xml(review="", outline=""))
+    conn = open_store(db)
+    add_song(conn, 11, "Album Missing", tmp_path / "does-not-exist.nfo")
+    add_song(conn, 12, "Album Broken", broken)
+    add_song(conn, 13, "Album Empty", empty)
+    add_song(conn, 14, "Album Good", good)
+    conn.close()
+    monkeypatch.setenv("JUKEBOX_DB", str(db))
+
+    assert main(["albums"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == (
+        "albums attempted 4: added 1, missing file 1, unparseable 1, no review text 1"
+    )
+    assert captured.err == ""
+
+
+def test_albums_command_fails_when_every_nfo_path_is_missing(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "music.db"
+    conn = open_store(db)
+    add_song(conn, 11, "Album A", tmp_path / "gone-a.nfo")
+    add_song(conn, 12, "Album B", tmp_path / "gone-b.nfo")
+    conn.close()
+    monkeypatch.setenv("JUKEBOX_DB", str(db))
+
+    assert main(["albums"]) == 2
+    captured = capsys.readouterr()
+    assert "missing file 2" in captured.out
+    assert "do not exist" not in captured.out
+    assert "none of the album.nfo paths" in captured.err
+    assert "wrong mount or path" in captured.err
 
 
 def test_albums_command_needs_only_the_database_setting(monkeypatch, capsys):
