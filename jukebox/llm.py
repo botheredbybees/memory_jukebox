@@ -62,9 +62,14 @@ def validate_vector(vector) -> list[float]:
     for x in vector:
         if isinstance(x, bool) or not isinstance(x, (int, float)):
             raise UnusableReply("embedding has a non-numeric entry")
-        if not math.isfinite(x) or abs(x) > FLOAT32_MAX:
-            raise UnusableReply("embedding has a non-finite or out-of-range entry")
-        out.append(float(x))
+        try:
+            # Magnitude first: comparing a huge int to a float cannot overflow,
+            # whereas math.isfinite(10**400) does.
+            if abs(x) > FLOAT32_MAX or not math.isfinite(x):
+                raise UnusableReply("embedding has a non-finite or out-of-range entry")
+            out.append(float(x))
+        except (OverflowError, ValueError) as exc:
+            raise UnusableReply("embedding has an entry that cannot be used as a number") from exc
     return out
 
 

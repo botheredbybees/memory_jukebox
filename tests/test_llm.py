@@ -1,5 +1,7 @@
 """Tests for the model clients. A fake `post` stands in for requests.post: no network."""
 
+from decimal import Decimal
+
 import pytest
 import requests
 
@@ -183,6 +185,9 @@ BAD_VECTORS = [
     pytest.param(None, id="none-vector"),
     pytest.param([0.5, 1e39], id="over-range"),
     pytest.param([0.5, -1e39], id="over-range-negative"),
+    pytest.param([0.5, 10**400], id="huge-int"),
+    pytest.param([0.5, -10**400], id="huge-negative-int"),
+    pytest.param([0.5, 2**200], id="int-over-float32-range"),
 ]
 
 
@@ -191,6 +196,24 @@ def test_validate_vector_rejects_bad_vectors_without_a_url(vector):
     with pytest.raises(UnusableReply) as info:
         validate_vector(vector)
     assert "http" not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [10**400, -10**400, 2**200, float("nan"), float("inf"), float("-inf"), 1e999,
+     "x", None, True, [1.0], Decimal("1.5"), Decimal("NaN"), 1 + 2j, b"1"],
+    ids=["huge-int", "huge-negative-int", "int-over-range", "nan", "inf", "-inf", "1e999",
+         "str", "none", "bool", "nested-list", "decimal", "decimal-nan", "complex", "bytes"],
+)
+def test_validate_vector_raises_only_unusable_reply_for_odd_entries(entry):
+    with pytest.raises(UnusableReply) as info:
+        validate_vector([0.5, entry])
+    assert type(info.value) is UnusableReply
+    assert "http" not in str(info.value)
+
+
+def test_validate_vector_accepts_a_small_int():
+    assert validate_vector([7, -3]) == [7.0, -3.0]
 
 
 def test_validate_vector_returns_floats_for_a_valid_list():

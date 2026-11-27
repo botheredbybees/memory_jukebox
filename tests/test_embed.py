@@ -18,6 +18,9 @@ BAD_VECTORS = [
     [1.0, True],
     [1.0, [2.0]],
     [1.0, 1e39],
+    [1.0, 10**400],
+    [1.0, -10**400],
+    [1.0, 2**200],
     [],
 ]
 
@@ -167,6 +170,14 @@ def test_embed_song_rejects_a_bad_vector_and_writes_no_row(store, bad):
     assert vector_ids(store) == set()
 
 
+def test_embed_song_accepts_a_small_int_entry(store):
+    tag(store, 1)
+    client = FakeEmbed()
+    client.vector_on = {1: [1, 2, 3]}
+    embed_song(store, 1, client)
+    assert store.execute("SELECT dim FROM song_vectors").fetchone()[0] == 3
+
+
 def test_embed_song_validates_before_the_dimension_check(store):
     tag(store, 1)
     tag(store, 2)
@@ -233,6 +244,16 @@ def test_embed_pending_skips_a_song_whose_vector_has_a_nan(store):
     stats = embed_pending(store, client)
     assert stats.unusable == 1
     assert stats.embedded == 2
+    assert stats.stopped_unavailable is False and stats.stopped_unusable is False
+    assert vector_ids(store) == {11, 12}
+
+
+def test_embed_pending_skips_a_song_whose_vector_has_a_huge_int(store):
+    add_tagged_songs(store, (10, 11, 12))
+    client = FakeEmbed()
+    client.vector_on = {1: [1.0, 10**400, 1.0, 1.0]}
+    stats = embed_pending(store, client)
+    assert stats.unusable == 1 and stats.embedded == 2
     assert stats.stopped_unavailable is False and stats.stopped_unusable is False
     assert vector_ids(store) == {11, 12}
 
