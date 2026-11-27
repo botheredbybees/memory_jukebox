@@ -2,7 +2,7 @@
 
 A personal photo-and-music reminiscence tool: pick a song you love, and watch a reel of photos from your own archive drift past, matched to the song's era, mood, and imagery. Intended for a family audience (one household, not public distribution) and designed to draw on the well-documented phenomenon of music-evoked autobiographical memory.
 
-This repository currently holds the **music metadata ingest** pipeline — the first of several components. The photo pipeline lives separately in `photo-dedupe`; the jukebox player itself is not yet built.
+This repository holds the **music metadata ingest** pipeline (`music_ingest.py`) and the **`jukebox/` package**: song tagging, embedding, photo matching and a Flask page for an existing host app. The photo pipeline lives separately in `photo-dedupe`. The jukebox commands, the order to run them, the `JUKEBOX_*` settings and how to register the page are in `CLAUDE.md` under "Jukebox package".
 
 ---
 

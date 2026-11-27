@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-`memory-jukebox` is a personal music-photo reminiscence tool. This repo holds only the **music metadata ingest pipeline** (`music_ingest.py`). The companion photo pipeline lives in `photo-dedupe`; the jukebox player is not yet built.
+`memory-jukebox` is a personal music-photo reminiscence tool. This repo holds two things: the **music metadata ingest pipeline** (`music_ingest.py`, one file) and the **`jukebox/` package**, which tags songs, embeds them, matches them to photos in the companion photo database (kept in `photo-dedupe`) and serves a page as a Flask blueprint for an existing host app. `music_ingest.py` is separate from the package and the package must not change it.
 
 See `README.md` for user-facing usage, `design.md` for architectural rationale, and `programmers_notes.md` for implementation gotchas and schema details.
 
@@ -26,11 +26,11 @@ Requirements: Python 3.10+. Optional deps (`requests`, `ollama`, `tqdm`) — the
 
 ## Running tests
 
-Run `pytest` from the repo root. The suite in `tests/` covers the `jukebox/` package only, not `music_ingest.py`.
+Run `pytest` from the repo root (Flask must be installed: `pip install -r requirements.txt`). The suite in `tests/` covers the `jukebox/` package only, not `music_ingest.py`.
 
 ## Manual testing
 
-`music_ingest.py` has no automated tests. The `test/` fixtures mentioned below do not exist in the repo. Use the sample fixtures in `examples/` and `test/` (see `programmers_notes.md` § "Minimum test fixture"):
+`music_ingest.py` has no automated tests, and the sample fixtures (`test/`, `examples/`) do not exist in the repo; the `jukebox/` tests build their own invented data. To try the ingest, build a small fixture yourself (see `programmers_notes.md` § "Minimum test fixture"):
 
 ```bash
 python music_ingest.py init     --music-db /tmp/test.db
@@ -44,7 +44,7 @@ Expected output: 1 artist, 27 songs, 1 lyric attached, 135 genre-themes.
 
 ## Architecture
 
-Everything lives in one file: `music_ingest.py` (~1000 lines). Top-to-bottom layout:
+The ingest is one file, `music_ingest.py` (~1000 lines); the jukebox is the `jukebox/` package (below). Top-to-bottom layout of `music_ingest.py`:
 
 ```
 imports + optional-dependency flags
@@ -61,6 +61,18 @@ cmd_report
 main() — argparse dispatcher
 ```
 
+### The `jukebox/` package
+
+One line per module:
+
+- `__main__.py`: the `python -m jukebox` commands. `config.py`: settings from `JUKEBOX_*` environment variables.
+- `store.py`: opens the music index and adds the jukebox tables (`song_tags`, `song_vectors`, `listen_log`, `album_reviews`).
+- `albums.py`: loads album review text from `album.nfo` files. `tagger.py`: tags songs with imagery and theme words (tiers; rule-based fallback).
+- `llm.py`: clients for the generate and embed model server. `embed.py`: embeds a song's tag text.
+- `photos.py`: read-only access to the photo database (Postgres with pgvector). `match.py`: ranks a song's nearest photos.
+- `service.py`: pick a song, search, listen log (no web code). `web.py` and `templates/`, `static/`: the Flask blueprint and page.
+- `trial.py`: blind comparison of candidate generate models.
+
 ### Data model
 
 ```
@@ -74,6 +86,34 @@ All three enrichment phases write to `song_themes` with different `source` value
 - Every phase is independently re-runnable. Commits happen per file/artist, not at end of phase — safe to interrupt.
 - LLM phase uses a `NOT EXISTS (SELECT 1 FROM song_themes WHERE ...)` guard to skip already-processed songs.
 - Jellyfin phase UPDATEs bibliographic fields without clobbering MediaMonkey play-stats.
+
+## Jukebox package
+
+Commands (`python -m jukebox <command>`). Every command needs `JUKEBOX_DB`. Exit code 2 means a bad config or database; 3 means it stopped because the model server was unavailable or gave 10 unusable replies in a row (what was done is kept; run it again to resume).
+
+| Command | Purpose | Also needs |
+|---|---|---|
+| `albums` | load album review text from `album.nfo` files | none |
+| `tag [--limit N]` | tag songs that have lyrics | `JUKEBOX_GEN_HOST`, `JUKEBOX_GEN_MODEL` |
+| `embed [--limit N]` | embed tagged songs that have no vector | `JUKEBOX_EMBED_HOST` (`JUKEBOX_EMBED_MODEL` is optional) |
+| `embed --reset --yes` | only delete every stored song vector, after changing the embed model (without `--yes` it deletes nothing and exits 2); then run `embed` again | none |
+| `inspect-photos` | list the vector columns and indexes of the photo database (read-only) | `JUKEBOX_PG_DSN` |
+| `trial --models HOST=MODEL,HOST=MODEL ...` | blind comparison of generate models on the tagging prompt | none (hosts are in `--models`) |
+
+Order: `albums`, `tag`, `embed`, then run the page inside the host app. A song not yet tagged is tagged and embedded on its first pick, so the batch commands are an optional head start.
+
+Environment variable names (set them in the environment; no values belong in this repo): `JUKEBOX_DB`, `JUKEBOX_MUSIC_ROOT`, `JUKEBOX_GEN_HOST`, `JUKEBOX_GEN_MODEL`, `JUKEBOX_EMBED_HOST`, `JUKEBOX_EMBED_MODEL`, `JUKEBOX_PG_DSN`. The host app, which serves the page, uses all of them.
+
+Registering the page in a Flask host:
+
+```python
+from jukebox.web import make_blueprint
+bp = make_blueprint(db_path=..., music_root=..., gen=GenerateClient(...), emb=EmbedClient(...),
+                    source=PgPhotoSource(dsn), photo_url=host_photo_url, weights=Weights())
+app.register_blueprint(bp, url_prefix="/jukebox")  # always mount under a prefix
+```
+
+`photo_url(rel_path)` is the host's own link to a photo; the blueprint never builds one. `make_blueprint` raises `FileNotFoundError` if `db_path` is not an existing file (so a mistyped path cannot create an empty database), so register it inside a try/except that logs the error and skips the page.
 
 ## Key implementation details
 

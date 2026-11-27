@@ -34,9 +34,9 @@ Failure modes the spec implies that no task would otherwise cover; each has a na
 
 ## Execution Notes (added at pre-flight, 2026-11-27)
 
-- **Branch and commits:** Peter authorised local commits on the worktree branch `jukebox-matching` only. Implementers commit each task there. Nothing is pushed or merged to `main` without a new instruction from Peter.
-- **Controller steps:** steps that touch the live systems (Task 2 Step 4 and 5, Task 2b Step 5, Task 3 Step 5, Task 5 Step 4, Task 9) are performed by the controller, with Peter told first of anything heavy or outside this worktree, never by an implementer subagent. Read-only checks of the photo database are allowed; the library scan and any write outside the worktree need Peter's go-ahead.
-- **Task 9 is a stop point:** it edits another repo that runs live. Ask Peter before touching it.
+- **Branch and commits:** The owner authorised local commits on the worktree branch `jukebox-matching` only. Implementers commit each task there. Nothing is pushed or merged to `main` without a new instruction from the owner.
+- **Controller steps:** steps that touch the live systems (Task 2 Step 4 and 5, Task 2b Step 5, Task 3 Step 5, Task 5 Step 4, Task 9) are performed by the controller, with the owner told first of anything heavy or outside this worktree, never by an implementer subagent. Read-only checks of the photo database are allowed; the library scan and any write outside the worktree need the owner's go-ahead.
+- **Task 9 is a stop point:** it edits another repo that runs live. Ask the owner before touching it.
 - **Running on the media server:** the code gets there by copying the worktree to a folder in the server's home directory (not the media drive). Do that only when a controller step needs it.
 
 ### Task 1: Package skeleton, config and store
@@ -74,7 +74,7 @@ Gates Tasks 6 and 9. Its output is a short written finding, not code in the repo
 - [ ] **Step 2: Run** it; expect FAIL.
 - [ ] **Step 3: Implement** `inspect_photo_db` against the photo database's catalog (information_schema and the pgvector column's declared dimension). Use `psycopg2` (add `psycopg2-binary` to `requirements.txt`; the media server already has `psycopg2`).
 - [ ] **Step 4: Run** the test; expect PASS. (Controller step, not the implementer's: then run `python -m jukebox inspect-photos` against the live database with `JUKEBOX_PG_DSN` set, and work out which vector column holds photo embeddings.)
-- [ ] **Step 5: Record the finding** as a comment on JUKEBOX-001 in the private tracker (model name used for photo embeddings, dimension, distance operator, table and column names, photo count). Do not put table or host names in this repo. **If the photo embedding model is not `nomic-embed-text` or the dimension differs from the embedder's, stop and report to Peter; do not re-embed photos.**
+- [ ] **Step 5: Record the finding** outside this repository, in the owner's own notes (model name used for photo embeddings, dimension, distance operator, table and column names, photo count). Do not put table or host names in this repo. **If the photo embedding model is not `nomic-embed-text` or the dimension differs from the embedder's, stop and report to the owner; do not re-embed photos.**
 
 ### Task 2b: Index the real library and load album reviews
 
@@ -217,7 +217,7 @@ Done **in the photo repo**, under that repo's own rules (full process for anythi
 - [ ] **Step 2: Run a Tier 1 slice**: `python -m jukebox tag --limit 200` then `python -m jukebox embed --limit 200` on the media server.
 - [ ] **Step 3: Verify in a browser** from the laptop: pick one song with lyrics, one without, one from the 1950s to 1970s; photos appear with reasons; kill the model server mid-pick and confirm a low-confidence answer, not an error page.
 - [ ] **Step 4: Verify the media drive is untouched**: listing before and after (`find ... -newer` or a checksum of a directory listing) shows no change.
-- [ ] **Step 5: Record results** as a comment on JUKEBOX-001. Commit in each repo only when Peter asks.
+- [ ] **Step 5: Record results** outside this repository (the owner's own notes). Commit in each repo only when the owner asks.
 
 ### Task 10: Model trial tool
 
@@ -235,5 +235,5 @@ Not blocking Tasks 1 to 9.
 - [ ] **Step 2: Run** `pytest tests/test_trial.py -v`; expect FAIL.
 - [ ] **Step 3: Implement** per the interfaces.
 - [ ] **Step 4: Run**; expect PASS.
-- [ ] **Step 5: Run the trial** on 20 songs (10 Peter picks, 10 random from Tier 1), let Peter judge blind, record the chosen model on JUKEBOX-001, and set `JUKEBOX_GEN_MODEL` accordingly.
+- [ ] **Step 5: Run the trial** on 20 songs (10 picked by the owner, 10 random from Tier 1), let the owner judge blind, record the chosen model outside this repository (the owner's own notes), and set `JUKEBOX_GEN_MODEL` accordingly.
 - [ ] **Step 6: Commit** on branch `jukebox-matching`: `feat: blind model trial (JUKEBOX-001)`.
