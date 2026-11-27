@@ -1,0 +1,129 @@
+"""Tests for the model clients. A fake `post` stands in for requests.post: no network."""
+
+import pytest
+import requests
+
+from jukebox.llm import EmbedClient, GenerateClient, ModelUnavailable, parse_json_reply
+
+
+class FakeResponse:
+    def __init__(self, payload=None, status_code=200, bad_json=False):
+        self._payload = payload
+        self.status_code = status_code
+        self._bad_json = bad_json
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+    def json(self):
+        if self._bad_json:
+            raise ValueError("not json")
+        return self._payload
+
+
+class RecordingPost:
+    def __init__(self, response=None, error=None):
+        self.response = response
+        self.error = error
+        self.calls = []
+
+    def __call__(self, url, json=None, timeout=None):
+        self.calls.append({"url": url, "json": json, "timeout": timeout})
+        if self.error:
+            raise self.error
+        return self.response
+
+
+def test_parse_json_reply_handles_fenced_and_chatty_replies():
+    assert parse_json_reply('{"a": 1}') == {"a": 1}
+    assert parse_json_reply('```json\n{"a": [1, 2]}\n```') == {"a": [1, 2]}
+    assert parse_json_reply('Sure! Here you go: {"a": {"b": "}"}} Hope that helps.') == {
+        "a": {"b": "}"}
+    }
+    assert parse_json_reply('{oops} then {"a": 1}') == {"a": 1}
+
+
+@pytest.mark.parametrize("text", ["", "no braces here", '{"a": 1', "[1, 2]"])
+def test_parse_json_reply_raises_value_error_without_an_object(text):
+    with pytest.raises(ValueError):
+        parse_json_reply(text)
+
+
+def test_generate_json_returns_parsed_object():
+    post = RecordingPost(FakeResponse({"response": '```json\n{"imagery": ["sea"]}\n```'}))
+    client = GenerateClient("http://model.test:1234/", "m1", post=post, timeout=7)
+    assert client.generate_json("hi") == {"imagery": ["sea"]}
+    assert post.calls[0]["url"] == "http://model.test:1234/api/generate"
+    assert post.calls[0]["timeout"] == 7
+
+
+def test_generate_json_raises_model_unavailable_on_connection_error():
+    post = RecordingPost(error=requests.ConnectionError("refused"))
+    client = GenerateClient("http://model.test", "m1", post=post)
+    with pytest.raises(ModelUnavailable):
+        client.generate_json("hi")
+
+
+def test_generate_json_raises_model_unavailable_on_timeout():
+    post = RecordingPost(error=requests.Timeout("slow"))
+    with pytest.raises(ModelUnavailable):
+        GenerateClient("http://model.test", "m1", post=post).generate_json("hi")
+
+
+def test_generate_json_raises_model_unavailable_on_http_503():
+    post = RecordingPost(FakeResponse(status_code=503))
+    with pytest.raises(ModelUnavailable):
+        GenerateClient("http://model.test", "m1", post=post).generate_json("hi")
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse({"response": "no json at all"}),
+        FakeResponse({"unexpected": 1}),
+        FakeResponse(bad_json=True),
+    ],
+)
+def test_generate_json_raises_model_unavailable_on_unusable_reply(response):
+    post = RecordingPost(response)
+    with pytest.raises(ModelUnavailable):
+        GenerateClient("http://model.test", "m1", post=post).generate_json("hi")
+
+
+def test_generate_json_sends_think_false():
+    post = RecordingPost(FakeResponse({"response": "{}"}))
+    GenerateClient("http://model.test", "m1", post=post).generate_json("tag this")
+    assert post.calls[0]["json"] == {
+        "model": "m1",
+        "prompt": "tag this",
+        "stream": False,
+        "think": False,
+    }
+
+
+def test_embed_sends_text_unchanged_and_returns_first_vector():
+    post = RecordingPost(FakeResponse({"embeddings": [[0.5, 0.25], [9.0, 9.0]]}))
+    client = EmbedClient("model.test:1234", "embedder", post=post, timeout=3)
+    assert client.embed("a quiet harbour") == [0.5, 0.25]
+    call = post.calls[0]
+    assert call["url"] == "http://model.test:1234/api/embed"
+    assert call["json"] == {"model": "embedder", "input": ["a quiet harbour"]}
+    assert call["timeout"] == 3
+
+
+@pytest.mark.parametrize(
+    "response, error",
+    [
+        (FakeResponse(status_code=500), None),
+        (FakeResponse({"embeddings": []}), None),
+        (FakeResponse({"nope": 1}), None),
+        (FakeResponse(bad_json=True), None),
+        (None, requests.ConnectionError("refused")),
+        (None, requests.Timeout("slow")),
+    ],
+)
+def test_embed_raises_model_unavailable_on_every_failure(response, error):
+    post = RecordingPost(response, error)
+    with pytest.raises(ModelUnavailable):
+        EmbedClient("http://model.test", "embedder", post=post).embed("x")

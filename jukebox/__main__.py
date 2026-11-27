@@ -6,7 +6,7 @@ import sys
 from jukebox.config import Config, ConfigError
 
 
-def _inspect_photos(config: Config) -> int:
+def _inspect_photos(config: Config, args: argparse.Namespace) -> int:
     from jukebox.photos import format_inspection, inspect_photo_db
 
     dsn = config.need("pg_dsn")
@@ -14,7 +14,7 @@ def _inspect_photos(config: Config) -> int:
     return 0
 
 
-def _albums(config: Config) -> int:
+def _albums(config: Config, args: argparse.Namespace) -> int:
     from jukebox.albums import AlbumStats, load_album_reviews
     from jukebox.store import open_store
 
@@ -48,7 +48,31 @@ def _albums(config: Config) -> int:
     return 0
 
 
-COMMANDS = {"inspect-photos": _inspect_photos, "albums": _albums}
+def _tag(config: Config, args: argparse.Namespace) -> int:
+    from jukebox import llm
+    from jukebox.store import open_store
+    from jukebox.tagger import run_batch
+
+    client = llm.GenerateClient(config.need("gen_host"), config.need("gen_model"))
+    conn = open_store(config.db_path)
+    try:
+        stats = run_batch(conn, client, limit=args.limit)
+    finally:
+        conn.close()
+    print(
+        f"tagged: processed {stats.processed}, skipped {stats.skipped} already tagged"
+    )
+    if stats.stopped_unavailable:
+        print(
+            "jukebox: the model is unavailable, so tagging stopped early "
+            "(tags written so far are kept; run it again to resume)",
+            file=sys.stderr,
+        )
+        return 3
+    return 0
+
+
+COMMANDS = {"inspect-photos": _inspect_photos, "albums": _albums, "tag": _tag}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -62,9 +86,14 @@ def main(argv: list[str] | None = None) -> int:
         "albums",
         help="load album review text from album.nfo files into the store (read-only on the nfo files)",
     )
+    tag = sub.add_parser(
+        "tag",
+        help="tag songs that have lyrics with imagery and theme words (needs the generate model)",
+    )
+    tag.add_argument("--limit", type=int, default=None, help="stop after tagging this many songs")
     args = parser.parse_args(argv)
     try:
-        return COMMANDS[args.command](Config.from_env())
+        return COMMANDS[args.command](Config.from_env(), args)
     except ConfigError as exc:
         print(f"jukebox: {exc}", file=sys.stderr)
         return 2
