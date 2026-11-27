@@ -65,15 +65,15 @@ Gates Tasks 6 and 9. Its output is a short written finding, not code in the repo
 
 **Files:**
 - Create: `jukebox/photos.py` (the `inspect` function only for now), `jukebox/__main__.py` (subcommand `inspect-photos`), `tests/test_photos_inspect.py`
-- Modify: `requirements.txt` (add the Postgres driver; the implementer finds the photo app's driver and DSN style)
+- Modify: `requirements.txt` (add `psycopg2-binary`)
 
 **Interfaces:**
-- Produces: `inspect_photo_db(dsn: str) -> dict` returning `{"table": str, "columns": list[str], "vector_column": str, "dim": int, "metric": str, "photo_count": int}`; read-only transaction (`SET default_transaction_read_only = on`). `python -m jukebox inspect-photos` prints it as text.
+- Produces: `inspect_photo_db(dsn: str) -> dict` with keys `vector_columns: list[{"schema": str, "table": str, "column": str, "dim": int | None, "approx_rows": int}]` (every pgvector column found in the catalog, dimension from the column's declared type) and `index_opclasses: list[{"table": str, "index": str, "opclass": str}]` (operator class of each vector index, e.g. `vector_cosine_ops`, which reveals the distance metric). The table layout is not known in advance, so it must be discovered, not assumed. Read-only transaction (`SET default_transaction_read_only = on`). Uses `psycopg2` (what the photo app uses; already installed on the media server). `python -m jukebox inspect-photos` prints it as text.
 
 - [ ] **Step 1: Write failing test** `test_inspect_uses_read_only_transaction` with a fake connection that records executed statements; assert the first statement sets read-only and no statement starts with `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP` or `ALTER`.
 - [ ] **Step 2: Run** it; expect FAIL.
-- [ ] **Step 3: Implement** `inspect_photo_db` against the photo database's catalog (information_schema and the pgvector column's declared dimension). Find how the photo app connects (driver, DSN) and use the same driver; add it to `requirements.txt`.
-- [ ] **Step 4: Run** the test; expect PASS. Then run `python -m jukebox inspect-photos` against the live database with `JUKEBOX_PG_DSN` set.
+- [ ] **Step 3: Implement** `inspect_photo_db` against the photo database's catalog (information_schema and the pgvector column's declared dimension). Use `psycopg2` (add `psycopg2-binary` to `requirements.txt`; the media server already has `psycopg2`).
+- [ ] **Step 4: Run** the test; expect PASS. (Controller step, not the implementer's: then run `python -m jukebox inspect-photos` against the live database with `JUKEBOX_PG_DSN` set, and work out which vector column holds photo embeddings.)
 - [ ] **Step 5: Record the finding** as a comment on JUKEBOX-001 in the private tracker (model name used for photo embeddings, dimension, distance operator, table and column names, photo count). Do not put table or host names in this repo. **If the photo embedding model is not `nomic-embed-text` or the dimension differs from the embedder's, stop and report to Peter; do not re-embed photos.**
 
 ### Task 2b: Index the real library and load album reviews
