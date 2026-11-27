@@ -14,7 +14,20 @@ def _inspect_photos(config: Config) -> int:
     return 0
 
 
-COMMANDS = {"inspect-photos": _inspect_photos}
+def _albums(config: Config) -> int:
+    from jukebox.albums import load_album_reviews
+    from jukebox.store import open_store
+
+    conn = open_store(config.db_path)
+    try:
+        added = load_album_reviews(conn)
+    finally:
+        conn.close()
+    print(f"added {added} album reviews")
+    return 0
+
+
+COMMANDS = {"inspect-photos": _inspect_photos, "albums": _albums}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,6 +36,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser(
         "inspect-photos",
         help="list the vector columns and indexes in the photo database (read-only)",
+    )
+    sub.add_parser(
+        "albums",
+        help="load album review text from album.nfo files into the store (read-only on the nfo files)",
     )
     args = parser.parse_args(argv)
     try:

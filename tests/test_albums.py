@@ -1,0 +1,167 @@
+"""Tests for the album review loader. All nfo files and songs are invented."""
+
+import pytest
+
+from jukebox.__main__ import main
+from jukebox.albums import load_album_reviews, parse_review
+from jukebox.store import open_store
+
+
+def write_nfo(path, body, *, bom=False, newline="\n"):
+    text = body.replace("\n", newline)
+    data = text.encode("utf-8")
+    if bom:
+        data = b"\xef\xbb\xbf" + data
+    path.write_bytes(data)
+    return path
+
+
+def album_xml(review=None, outline=None, root="album"):
+    parts = ['<?xml version="1.0" encoding="utf-8" standalone="yes"?>', f"<{root}>"]
+    if review is not None:
+        parts.append(f"  <review>{review}</review>")
+    if outline is not None:
+        parts.append(f"  <outline>{outline}</outline>")
+    parts.append("  <title>Slow Tide</title>")
+    parts.append(f"</{root}>")
+    return "\n".join(parts) + "\n"
+
+
+def add_song(conn, song_id, album_folder, nfo_path):
+    conn.execute(
+        "INSERT INTO songs (song_id, title, artist, album_folder, album_nfo_path) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (song_id, f"Song {song_id}", "The Paper Lanterns", album_folder, None if nfo_path is None else str(nfo_path)),
+    )
+    conn.commit()
+
+
+def review_rows(conn):
+    return conn.execute(
+        "SELECT album_folder, review FROM album_reviews ORDER BY album_folder"
+    ).fetchall()
+
+
+def test_parse_review_prefers_review_over_outline(tmp_path):
+    nfo = write_nfo(
+        tmp_path / "album.nfo",
+        album_xml(review="Long text.\nSecond paragraph.", outline="Short text."),
+    )
+    assert parse_review(nfo) == "Long text.\nSecond paragraph."
+
+
+def test_parse_review_falls_back_to_outline(tmp_path):
+    nfo = write_nfo(tmp_path / "album.nfo", album_xml(review="  ", outline="Short text."))
+    assert parse_review(nfo) == "Short text."
+
+
+def test_parse_review_returns_none_for_broken_xml(tmp_path):
+    nfo = write_nfo(tmp_path / "album.nfo", "<album><review>never closed")
+    assert parse_review(nfo) is None
+
+
+def test_parse_review_returns_none_for_wrong_root(tmp_path):
+    nfo = write_nfo(tmp_path / "album.nfo", album_xml(review="Text.", root="artist"))
+    assert parse_review(nfo) is None
+
+
+def test_parse_review_returns_none_when_review_and_outline_are_empty(tmp_path):
+    nfo = write_nfo(tmp_path / "album.nfo", album_xml(review="", outline=" "))
+    assert parse_review(nfo) is None
+
+
+def test_parse_review_reads_a_file_with_a_byte_order_mark(tmp_path):
+    nfo = write_nfo(tmp_path / "album.nfo", album_xml(review="Text after a BOM."), bom=True)
+    assert parse_review(nfo) == "Text after a BOM."
+
+
+def test_parse_review_normalises_windows_line_endings(tmp_path):
+    nfo = write_nfo(
+        tmp_path / "album.nfo",
+        album_xml(review="\n  First line.\nSecond line.\n"),
+        newline="\r\n",
+    )
+    assert parse_review(nfo) == "First line.\nSecond line."
+
+
+def test_parse_review_returns_none_for_a_missing_file(tmp_path):
+    assert parse_review(tmp_path / "absent.nfo") is None
+
+
+def test_load_album_reviews_is_idempotent(store, tmp_path):
+    nfo_a = write_nfo(tmp_path / "a.nfo", album_xml(review="Review A."))
+    nfo_b = write_nfo(tmp_path / "b.nfo", album_xml(outline="Outline B."))
+    # Two songs share album A: one row only. Song 3 has no album and is ignored.
+    add_song(store, 11, "Album A", nfo_a)
+    add_song(store, 12, "Album A", nfo_a)
+    add_song(store, 13, "Album B", nfo_b)
+    add_song(store, 14, "Album C", None)
+
+    assert load_album_reviews(store) == 2
+    assert review_rows(store) == [("Album A", "Review A."), ("Album B", "Outline B.")]
+    assert load_album_reviews(store) == 0
+    assert len(review_rows(store)) == 2
+
+
+def test_load_album_reviews_does_not_overwrite_an_existing_row(store, tmp_path):
+    nfo = write_nfo(tmp_path / "a.nfo", album_xml(review="New text."))
+    add_song(store, 11, "Album A", nfo)
+    store.execute("INSERT INTO album_reviews VALUES ('Album A', 'Old text.')")
+    store.commit()
+
+    assert load_album_reviews(store) == 0
+    assert review_rows(store) == [("Album A", "Old text.")]
+
+
+def test_load_album_reviews_respects_limit(store, tmp_path):
+    for n, name in enumerate(["Album A", "Album B", "Album C"], start=1):
+        nfo = write_nfo(tmp_path / f"{n}.nfo", album_xml(review=f"Review {n}."))
+        add_song(store, 10 + n, name, nfo)
+
+    assert load_album_reviews(store, limit=2) == 2
+    assert len(review_rows(store)) == 2
+    assert load_album_reviews(store) == 1
+    assert len(review_rows(store)) == 3
+
+
+def test_load_album_reviews_skips_missing_unreadable_and_empty_files(store, tmp_path):
+    good = write_nfo(tmp_path / "good.nfo", album_xml(review="Good review."))
+    broken = write_nfo(tmp_path / "broken.nfo", "<album><review>oops")
+    empty = write_nfo(tmp_path / "empty.nfo", album_xml(review="", outline=""))
+    add_song(store, 11, "Album Missing", tmp_path / "does-not-exist.nfo")
+    add_song(store, 12, "Album Broken", broken)
+    add_song(store, 13, "Album Empty", empty)
+    add_song(store, 14, "Album Good", good)
+
+    assert load_album_reviews(store) == 1
+    assert review_rows(store) == [("Album Good", "Good review.")]
+
+
+def test_load_album_reviews_leaves_the_nfo_files_untouched(store, tmp_path):
+    nfo = write_nfo(tmp_path / "a.nfo", album_xml(review="Review A."))
+    before = (nfo.read_bytes(), nfo.stat().st_mtime_ns)
+    add_song(store, 11, "Album A", nfo)
+
+    load_album_reviews(store)
+
+    assert (nfo.read_bytes(), nfo.stat().st_mtime_ns) == before
+
+
+def test_albums_command_reports_rows_added(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "music.db"
+    nfo = write_nfo(tmp_path / "a.nfo", album_xml(review="Review A."))
+    conn = open_store(db)
+    add_song(conn, 11, "Album A", nfo)
+    conn.close()
+    monkeypatch.setenv("JUKEBOX_DB", str(db))
+
+    assert main(["albums"]) == 0
+    assert "added 1 album review" in capsys.readouterr().out
+    assert main(["albums"]) == 0
+    assert "added 0 album review" in capsys.readouterr().out
+
+
+def test_albums_command_needs_only_the_database_setting(monkeypatch, capsys):
+    monkeypatch.delenv("JUKEBOX_DB", raising=False)
+    assert main(["albums"]) == 2
+    assert "JUKEBOX_DB" in capsys.readouterr().err
