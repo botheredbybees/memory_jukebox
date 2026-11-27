@@ -8,10 +8,13 @@ import math
 import random
 import re
 from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING
 
 from jukebox.llm import validate_vector
 from jukebox.photos import PhotoHit, PhotoSource
-from jukebox.store import SongTags
+
+if TYPE_CHECKING:  # annotations only: keeps the store (and sqlite3) out of this module
+    from jukebox.store import SongTags
 
 # Heuristic, not a fact: a song dated after 1990 on an album like "70's Hits"
 # or "Gold" is probably a compilation, so the song's year says nothing about
@@ -71,7 +74,7 @@ def _era_applies(song_year: int | None, album: str | None) -> bool:
     return not is_compilation
 
 
-def _song_words(tags: SongTags) -> list[str]:
+def _song_words(tags: "SongTags") -> list[str]:
     """Imagery then themes, lowercase, deduplicated, original order kept."""
     seen: dict[str, None] = {}
     for tag in [*tags.imagery, *tags.themes]:
@@ -90,7 +93,7 @@ def _reason(words: list[str], photo: PhotoHit) -> list[str]:
 
 def match_song(
     song_vector: list[float],
-    tags: SongTags,
+    tags: "SongTags",
     song_year: int | None,
     source: PhotoSource,
     *,

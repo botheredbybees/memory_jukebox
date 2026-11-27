@@ -328,3 +328,22 @@ def test_weights_from_dict_rejects_bad_values(value):
 def test_weights_from_dict_rejects_non_dict():
     with pytest.raises(ValueError):
         Weights.from_dict([("era", 0.1)])
+
+
+# --- purity ------------------------------------------------------------------
+
+def test_importing_match_does_not_load_the_store_or_database_modules():
+    import pathlib
+    import subprocess
+    import sys
+
+    root = str(pathlib.Path(__file__).resolve().parent.parent)
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import jukebox.match; "
+        "bad = [m for m in ('jukebox.store', 'music_ingest', 'sqlite3') if m in sys.modules]; "
+        "print(','.join(bad)); sys.exit(1 if bad else 0)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code, root], capture_output=True, text=True
+    )
+    assert result.returncode == 0, f"match imported: {result.stdout.strip()} {result.stderr}"
