@@ -1,0 +1,330 @@
+"""Tests for the matcher. All photos are invented; no database or network."""
+
+import random
+
+import pytest
+
+from jukebox.llm import UnusableReply
+from jukebox.match import Match, Weights, match_song
+from jukebox.photos import FakePhotoSource, PhotoHit, PhotoSourceUnavailable
+from jukebox.store import SongTags
+
+VEC = [0.1, 0.2, 0.3]
+NO_DRIFT = Weights(drift=0.0)
+
+
+def hit(pid, sim, year=None, tags=(), desc="", taken_at="unset"):
+    if taken_at == "unset":
+        taken_at = None if year is None else f"{year}-06-15T10:00:00"
+    return PhotoHit(
+        photo_id=pid,
+        rel_path=f"{pid}.jpg",
+        taken_at=taken_at,
+        description=desc,
+        tags=list(tags),
+        similarity=sim,
+    )
+
+
+def tags(imagery=(), themes=(), tier=1):
+    return SongTags(list(imagery), list(themes), tier)
+
+
+class RecordingSource:
+    """A source that records every call and returns fixed hits."""
+
+    def __init__(self, hits=()):
+        self.calls = []
+        self._inner = FakePhotoSource(list(hits))
+
+    def nearest(self, vector, k):
+        self.calls.append((vector, k))
+        return self._inner.nearest(vector, k)
+
+
+class RaisingSource:
+    def nearest(self, vector, k):
+        raise PhotoSourceUnavailable("photo database unavailable (Fake)")
+
+
+def score_of(matches, pid):
+    return next(m.score for m in matches if m.photo.photo_id == pid)
+
+
+# --- the tests named in the brief ---------------------------------------
+
+def test_matches_carry_reason_words():
+    source = FakePhotoSource([hit("a", 0.9, tags=["beach", "sunset"], desc="waves")])
+    result = match_song(VEC, tags(imagery=["beach", "waves"], themes=["loss"]), 1990, source)
+    assert result[0].reason == ["beach", "waves"]
+
+
+def test_empty_photo_source_returns_empty_list_without_error():
+    assert match_song(VEC, tags(), 1990, FakePhotoSource([])) == []
+
+
+def test_weak_hits_are_still_returned_with_low_confidence():
+    source = FakePhotoSource([hit("a", 0.2), hit("b", 0.1)])
+    result = match_song(VEC, tags(imagery=["x"]), 1990, source)
+    assert [m.photo.photo_id for m in result] == ["a", "b"]
+    assert all(m.confidence == "low" for m in result)
+
+
+def test_era_bonus_prefers_nearer_year_when_similarity_equal():
+    source = FakePhotoSource([hit("far", 0.8, year=1950), hit("near", 0.8, year=1985)])
+    result = match_song(VEC, tags(), 1985, source, weights=NO_DRIFT)
+    assert [m.photo.photo_id for m in result] == ["near", "far"]
+
+
+def test_era_bonus_ignored_when_year_is_a_compilation_year():
+    source = FakePhotoSource([hit("far", 0.8, year=1950), hit("near", 0.8, year=1992)])
+    result = match_song(VEC, tags(), 1992, source, album="Greatest Hits", weights=NO_DRIFT)
+    # No bonus for either, so the equal similarities keep the source order.
+    assert [m.photo.photo_id for m in result] == ["far", "near"]
+    assert score_of(result, "near") == pytest.approx(0.8)
+
+
+def test_drift_changes_order_only_among_near_ties():
+    source = FakePhotoSource([hit("a", 0.80), hit("b", 0.79), hit("c", 0.50)])
+    weights = Weights(era=0.0, drift=0.05)
+    result = match_song(VEC, tags(), 1990, source, weights=weights, rng=random.Random(1))
+    # Random(1) draws 0.134... then 0.847...: the near tie flips, the weak hit does not.
+    assert [m.photo.photo_id for m in result] == ["b", "a", "c"]
+
+
+def test_tier_3_tags_force_low_confidence():
+    source = FakePhotoSource([hit("a", 0.95)])
+    result = match_song(VEC, tags(tier=3), 1990, source)
+    assert result[0].confidence == "low"
+
+
+# --- era bonus values ------------------------------------------------------
+
+@pytest.mark.parametrize("photo_year, bonus", [
+    (1985, 0.15),
+    (1970, 0.075),
+    (1995, 0.10),
+    (1955, 0.0),
+    (1900, 0.0),
+])
+def test_era_bonus_exact_values(photo_year, bonus):
+    source = FakePhotoSource([hit("a", 0.6, year=photo_year)])
+    result = match_song(VEC, tags(), 1985, source, weights=NO_DRIFT)
+    assert result[0].score == pytest.approx(0.6 + bonus)
+
+
+def test_photo_without_date_gets_no_era_bonus():
+    source = FakePhotoSource([hit("a", 0.6, year=None)])
+    result = match_song(VEC, tags(), 1985, source, weights=NO_DRIFT)
+    assert result[0].score == pytest.approx(0.6)
+
+
+def test_unparseable_taken_at_gets_no_era_bonus():
+    source = FakePhotoSource([hit("a", 0.6, taken_at="sometime in summer")])
+    result = match_song(VEC, tags(), 1985, source, weights=NO_DRIFT)
+    assert result[0].score == pytest.approx(0.6)
+
+
+def test_no_song_year_means_no_era_bonus():
+    source = FakePhotoSource([hit("a", 0.6, year=1985)])
+    result = match_song(VEC, tags(), None, source, weights=NO_DRIFT)
+    assert result[0].score == pytest.approx(0.6)
+
+
+def test_compilation_album_after_1990_gets_no_era_bonus():
+    source = FakePhotoSource([hit("a", 0.6, year=1992)])
+    result = match_song(VEC, tags(), 1992, source, album="70's Hits", weights=NO_DRIFT)
+    assert result[0].score == pytest.approx(0.6)
+
+
+def test_normal_album_after_1990_keeps_era_bonus():
+    source = FakePhotoSource([hit("a", 0.6, year=1992)])
+    result = match_song(VEC, tags(), 1992, source, album="Midnight Roads", weights=NO_DRIFT)
+    assert result[0].score == pytest.approx(0.75)
+
+
+def test_missing_album_is_never_a_compilation():
+    source = FakePhotoSource([hit("a", 0.6, year=1992)])
+    result = match_song(VEC, tags(), 1992, source, album=None, weights=NO_DRIFT)
+    assert result[0].score == pytest.approx(0.75)
+
+
+def test_compilation_pattern_needs_year_after_1990():
+    source = FakePhotoSource([hit("a", 0.6, year=1985)])
+    result = match_song(VEC, tags(), 1985, source, album="Gold", weights=NO_DRIFT)
+    assert result[0].score == pytest.approx(0.75)
+
+
+# --- reason ----------------------------------------------------------------
+
+def test_reason_matches_whole_words_only():
+    source = FakePhotoSource([hit("a", 0.9, tags=["party"], desc="a crowded party")])
+    result = match_song(VEC, tags(imagery=["art"]), 1990, source)
+    assert result[0].reason == ["similar mood"]
+
+
+def test_reason_matching_is_case_insensitive_and_lowercased():
+    source = FakePhotoSource([hit("a", 0.9, tags=["Beach"], desc="Golden SAND")])
+    result = match_song(VEC, tags(imagery=["BEACH", "Sand"]), 1990, source)
+    assert result[0].reason == ["beach", "sand"]
+
+
+def test_reason_lists_imagery_before_themes_and_deduplicates():
+    source = FakePhotoSource([hit("a", 0.9, tags=["rain", "love", "road"])])
+    song = tags(imagery=["road", "Rain"], themes=["love", "rain"])
+    result = match_song(VEC, song, 1990, source)
+    assert result[0].reason == ["road", "rain", "love"]
+
+
+def test_reason_is_capped_at_five_words():
+    words = ["a1", "b2", "c3", "d4", "e5", "f6", "g7"]
+    source = FakePhotoSource([hit("a", 0.9, tags=words)])
+    result = match_song(VEC, tags(imagery=words[:4], themes=words[4:]), 1990, source)
+    assert result[0].reason == words[:5]
+
+
+def test_reason_falls_back_when_song_has_no_tags():
+    source = FakePhotoSource([hit("a", 0.9, tags=["beach"])])
+    result = match_song(VEC, tags(), 1990, source)
+    assert result[0].reason == ["similar mood"]
+
+
+# --- confidence ------------------------------------------------------------
+
+@pytest.mark.parametrize("tier, best, expected", [
+    (1, 0.9, "high"),
+    (2, 0.9, "high"),
+    (3, 0.9, "low"),
+    (None, 0.9, "low"),
+    (1, 0.3, "low"),
+    (2, 0.3, "low"),
+    (3, 0.3, "low"),
+    (None, 0.3, "low"),
+])
+def test_confidence_by_tier_and_best_similarity(tier, best, expected):
+    source = FakePhotoSource([hit("a", best), hit("b", 0.1)])
+    result = match_song(VEC, tags(tier=tier), 1990, source)
+    assert {m.confidence for m in result} == {expected}
+
+
+def test_confidence_uses_best_similarity_not_each_photos():
+    source = FakePhotoSource([hit("a", 0.9), hit("b", 0.1)])
+    result = match_song(VEC, tags(tier=1), 1990, source)
+    assert [m.confidence for m in result] == ["high", "high"]
+
+
+def test_confidence_threshold_is_configurable_and_strict():
+    source = FakePhotoSource([hit("a", 0.6)])
+    assert match_song(VEC, tags(), 1990, source, low_similarity=0.6)[0].confidence == "high"
+    assert match_song(VEC, tags(), 1990, source, low_similarity=0.7)[0].confidence == "low"
+
+
+# --- candidates, k, rng ----------------------------------------------------
+
+def test_source_is_asked_for_four_times_k():
+    source = RecordingSource([hit("a", 0.9)])
+    match_song(VEC, tags(), 1990, source, k=5)
+    assert source.calls == [(VEC, 20)]
+
+
+def test_default_k_is_twelve_and_requests_48():
+    source = RecordingSource([hit("a", 0.9)])
+    match_song(VEC, tags(), 1990, source)
+    assert source.calls[0][1] == 48
+
+
+def test_result_is_at_most_k_and_best_scores_first():
+    source = FakePhotoSource([hit(str(i), 0.5 + i / 100) for i in range(30)])
+    result = match_song(VEC, tags(), None, source, k=3, weights=NO_DRIFT)
+    assert [m.photo.photo_id for m in result] == ["29", "28", "27"]
+    assert all(isinstance(m, Match) for m in result)
+
+
+def test_era_bonus_can_promote_a_candidate_beyond_the_top_k_by_similarity():
+    hits = [hit(f"h{i}", 0.9 - i * 0.001, year=1900) for i in range(3)]
+    hits.append(hit("old-friend", 0.85, year=1985))
+    result = match_song(VEC, tags(), 1985, FakePhotoSource(hits), k=2, weights=NO_DRIFT)
+    assert result[0].photo.photo_id == "old-friend"
+
+
+def test_seeded_rng_gives_reproducible_scores():
+    hits = [hit("a", 0.8), hit("b", 0.79), hit("c", 0.78)]
+    first = match_song(VEC, tags(), 1990, FakePhotoSource(hits), rng=random.Random(7))
+    second = match_song(VEC, tags(), 1990, FakePhotoSource(hits), rng=random.Random(7))
+    assert [(m.photo.photo_id, m.score) for m in first] == [
+        (m.photo.photo_id, m.score) for m in second
+    ]
+
+
+def test_drift_is_drawn_once_per_candidate_in_candidate_order():
+    hits = [hit("a", 0.8), hit("b", 0.7)]
+    draws = random.Random(3)
+    expected_a, expected_b = draws.random(), draws.random()
+    result = match_song(VEC, tags(), None, FakePhotoSource(hits), rng=random.Random(3))
+    assert score_of(result, "a") == pytest.approx(0.8 + 0.05 * expected_a)
+    assert score_of(result, "b") == pytest.approx(0.7 + 0.05 * expected_b)
+
+
+@pytest.mark.parametrize("k", [0, -1, True, 1.5, "3", None])
+def test_bad_k_is_rejected_before_the_source_is_called(k):
+    source = RecordingSource([hit("a", 0.9)])
+    with pytest.raises(ValueError):
+        match_song(VEC, tags(), 1990, source, k=k)
+    assert source.calls == []
+
+
+@pytest.mark.parametrize("vector", [[], None, [float("nan")], [True], ["x"]])
+def test_bad_vector_never_calls_the_source(vector):
+    source = RecordingSource([hit("a", 0.9)])
+    with pytest.raises(UnusableReply):
+        match_song(vector, tags(), 1990, source)
+    assert source.calls == []
+
+
+def test_photo_source_unavailable_propagates():
+    with pytest.raises(PhotoSourceUnavailable):
+        match_song(VEC, tags(), 1990, RaisingSource())
+
+
+def test_matcher_never_returns_empty_when_source_has_a_photo():
+    source = FakePhotoSource([hit("a", 0.01)])
+    result = match_song(VEC, tags(tier=3), None, source)
+    assert len(result) == 1
+    assert result[0].reason
+
+
+# --- Weights ---------------------------------------------------------------
+
+def test_weights_defaults():
+    w = Weights()
+    assert (w.similarity, w.era, w.drift) == (1.0, 0.15, 0.05)
+
+
+def test_weights_are_frozen():
+    with pytest.raises(Exception):
+        Weights().era = 1.0
+
+
+def test_weights_from_partial_dict_keeps_other_defaults():
+    w = Weights.from_dict({"era": 0.3})
+    assert (w.similarity, w.era, w.drift) == (1.0, 0.3, 0.05)
+
+
+def test_weights_from_empty_dict_is_the_defaults():
+    assert Weights.from_dict({}) == Weights()
+
+
+def test_weights_from_dict_rejects_unknown_key_naming_it():
+    with pytest.raises(ValueError, match="erra"):
+        Weights.from_dict({"erra": 0.3})
+
+
+@pytest.mark.parametrize("value", [-0.1, "0.2", None, True, float("nan"), float("inf")])
+def test_weights_from_dict_rejects_bad_values(value):
+    with pytest.raises(ValueError):
+        Weights.from_dict({"drift": value})
+
+
+def test_weights_from_dict_rejects_non_dict():
+    with pytest.raises(ValueError):
+        Weights.from_dict([("era", 0.1)])
