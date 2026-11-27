@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memory-jukebox"
+version = "0.1.0"
+description = "Pick a song, see matching photos"
+requires-python = ">=3.12"
+dependencies = ["requests", "flask"]
+
+[tool.setuptools]
+packages = ["jukebox"]
+py-modules = ["music_ingest"]
+
+[tool.setuptools.package-data]
+jukebox = ["templates/*", "static/*"]

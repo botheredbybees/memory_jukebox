@@ -24,9 +24,13 @@ python music_ingest.py report --music-db ...
 
 Requirements: Python 3.10+. Optional deps (`requests`, `ollama`, `tqdm`) — the script degrades gracefully without them.
 
+## Running tests
+
+Run `pytest` from the repo root. The suite in `tests/` covers the `jukebox/` package only, not `music_ingest.py`.
+
 ## Manual testing
 
-No automated tests. Use the sample fixtures in `examples/` and `test/` (see `programmers_notes.md` § "Minimum test fixture"):
+`music_ingest.py` has no automated tests. The `test/` fixtures mentioned below do not exist in the repo. Use the sample fixtures in `examples/` and `test/` (see `programmers_notes.md` § "Minimum test fixture"):
 
 ```bash
 python music_ingest.py init     --music-db /tmp/test.db
