@@ -11,6 +11,7 @@ from jukebox.photos import FakePhotoSource, PhotoHit, PhotoSourceUnavailable
 from jukebox.service import (
     EVENTS,
     EMBED_DOWN_NOTE,
+    EMBED_MODEL_CHANGED_NOTE,
     NO_MATCHES_NOTE,
     PHOTO_DOWN_NOTE,
     TAGS_APPROXIMATE_NOTE,
@@ -333,6 +334,34 @@ def test_pick_with_non_finite_stored_vector_reports_embedder_note(store):
     assert result.matches == [] and result.note == EMBED_DOWN_NOTE
 
 
+def test_pick_when_embedding_model_changed_returns_distinct_note(store):
+    store.execute(
+        "INSERT INTO song_vectors (song_id, model, dim, vector, tier, created_at) "
+        "VALUES (2, 'old-model', 2, ?, 1, '2026-01-01')",
+        (vector_to_blob([0.5, 0.5]),),
+    )
+    store.commit()
+    result = pick(store)  # the fake embedder returns 4 dimensions
+    assert result.matches == []
+    assert result.note == EMBED_MODEL_CHANGED_NOTE
+    assert result.note == (
+        "The stored song embeddings were made with a different model. "
+        "Clear the stored vectors and run the embed command again."
+    )
+    assert result.note != EMBED_DOWN_NOTE
+    assert result.tier == 1
+    assert store.execute("SELECT COUNT(*) FROM song_vectors WHERE song_id = 1").fetchone()[0] == 0
+
+
+def test_pick_propagates_other_errors_from_embed_song(store, monkeypatch):
+    def boom(conn, song_id, client):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr("jukebox.service.embed_song", boom)
+    with pytest.raises(RuntimeError):
+        pick(store)
+
+
 def test_pick_when_photo_source_down_returns_photo_note(store):
     secret = "host=db.invalid password=hunter2"
     result = pick(store, source=RaisingSource(PhotoSourceUnavailable(secret)))
@@ -353,7 +382,7 @@ def test_pick_unknown_song_raises_lookup_error(store):
 
 
 def test_notes_carry_no_url_host_or_driver_text():
-    for note in (EMBED_DOWN_NOTE, PHOTO_DOWN_NOTE, NO_MATCHES_NOTE, TAGS_APPROXIMATE_NOTE):
+    for note in (EMBED_DOWN_NOTE, EMBED_MODEL_CHANGED_NOTE, PHOTO_DOWN_NOTE, NO_MATCHES_NOTE, TAGS_APPROXIMATE_NOTE):
         assert "://" not in note and "psycopg" not in note.lower()
 
 

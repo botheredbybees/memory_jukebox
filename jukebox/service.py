@@ -10,7 +10,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from jukebox.embed import embed_song, song_text
+from jukebox.embed import DimensionMismatch, embed_song, song_text
 from jukebox.llm import EmbedClient, GenerateClient, ModelUnavailable, UnusableReply, validate_vector
 from jukebox.match import Match, Weights, match_song
 from jukebox.photos import PhotoSource, PhotoSourceUnavailable
@@ -22,6 +22,10 @@ MIN_LIMIT, MAX_LIMIT = 1, 100
 
 # Fixed wording: no URL, host or driver text ever reaches a page through a note.
 EMBED_DOWN_NOTE = "The embedding service is unavailable, so no photos could be matched."
+EMBED_MODEL_CHANGED_NOTE = (
+    "The stored song embeddings were made with a different model. "
+    "Clear the stored vectors and run the embed command again."
+)
 PHOTO_DOWN_NOTE = "The photo database is unavailable."
 NO_MATCHES_NOTE = "No photos matched this song."
 TAGS_APPROXIMATE_NOTE = "Tags are approximate because the language model was unavailable."
@@ -134,6 +138,8 @@ def pick_song(conn: sqlite3.Connection, song_id: int, *, gen: GenerateClient,
         vector = _song_vector(conn, song_id, song, tags, emb, transient)
     except ModelUnavailable:  # includes UnusableReply
         return PickResult(summary, tier, [], EMBED_DOWN_NOTE)
+    except DimensionMismatch:  # only embed_song raises it; the transient path stores nothing
+        return PickResult(summary, tier, [], EMBED_MODEL_CHANGED_NOTE)
     try:
         matches = match_song(vector, tags, song["release_year"], source,
                              album=song["album"], weights=weights, k=k, rng=rng)
