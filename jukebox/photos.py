@@ -1,10 +1,15 @@
 """Read-only access to the photo database (Postgres with the pgvector extension).
 
-The table layout is not known in advance, so `inspect_photo_db` discovers it
-from the Postgres catalog. Nothing here writes to the photo database.
+`inspect_photo_db` discovers the table layout from the Postgres catalog, and
+`PgPhotoSource` finds the photos nearest to a song's embedding. Nothing here
+writes to the photo database: the only statements ever issued are three
+session SETs and one SELECT.
 """
 
-from typing import Callable
+from dataclasses import dataclass
+from typing import Callable, Protocol
+
+from jukebox.llm import validate_vector
 
 # The first statement on every connection. Every later statement is a SELECT.
 READ_ONLY_SQL = "SET default_transaction_read_only = on"
@@ -86,6 +91,126 @@ def inspect_photo_db(dsn: str, *, connect: Callable | None = None) -> dict:
             for table, index, opclass in index_rows
         ],
     }
+
+
+@dataclass
+class PhotoHit:
+    """One photo found for a song."""
+
+    photo_id: str
+    rel_path: str  # "" when the photo database has no path for it
+    taken_at: str | None  # ISO-8601, or None
+    description: str
+    tags: list[str]
+    similarity: float  # 1 - cosine distance; higher is closer
+
+
+class PhotoSource(Protocol):
+    def nearest(self, vector: list[float], k: int) -> list[PhotoHit]:
+        """Up to k photos closest to `vector`, best first."""
+        ...
+
+
+class PhotoSourceUnavailable(Exception):
+    """The photo database could not be read. The message never carries the DSN,
+    host, query text or driver message."""
+
+
+# Photos are rows of documents with source_type = 'photo'; their embeddings
+# live in document_chunks (one chunk per photo). The HNSW index there uses
+# cosine ops, so `<=>` is the distance and similarity = 1 - distance. The
+# vector is a bound parameter (a pgvector text literal), never part of the SQL.
+NEAREST_SQL = """
+SELECT d.id,
+       d.metadata->>'rel_path',
+       d.event_date,
+       d.content,
+       d.metadata->'keywords',
+       1 - (c.embedding <=> %s::vector) AS similarity
+FROM memoir.document_chunks c
+JOIN memoir.documents d ON d.id = c.document_id
+WHERE d.source_type = 'photo'
+ORDER BY c.embedding <=> %s::vector
+LIMIT %s
+"""
+
+# Photo chunks are about a fifth of the shared HNSW index, so a filtered
+# nearest-neighbour query returns too few rows with the defaults. These two
+# session settings fix that; they change nothing in the database.
+HNSW_SETTINGS_SQL = (
+    "SET hnsw.iterative_scan = relaxed_order",
+    "SET hnsw.ef_search = 200",
+)
+
+
+def _vector_literal(vector: list[float]) -> str:
+    return "[" + ",".join(repr(float(x)) for x in vector) + "]"
+
+
+def _to_hit(row) -> PhotoHit:
+    photo_id, rel_path, event_date, content, keywords, similarity = row
+    if hasattr(event_date, "isoformat"):
+        taken_at = event_date.isoformat()
+    else:
+        taken_at = None if event_date is None else str(event_date)
+    return PhotoHit(
+        photo_id=str(photo_id),
+        # A photo with no path is still returned: the page can show its description.
+        rel_path="" if rel_path is None else str(rel_path),
+        taken_at=taken_at,
+        description="" if content is None else str(content),
+        tags=[str(t) for t in keywords] if isinstance(keywords, list) else [],
+        similarity=float(similarity),
+    )
+
+
+class PgPhotoSource:
+    """PhotoSource backed by the photo database. Opens a fresh connection per call."""
+
+    def __init__(self, dsn: str, *, connect: Callable | None = None):
+        self._dsn = dsn
+        self._connect = connect or _connect
+
+    def nearest(self, vector: list[float], k: int) -> list[PhotoHit]:
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            raise ValueError("k must be a positive integer")
+        literal = _vector_literal(validate_vector(vector))
+        try:
+            conn = self._connect(self._dsn)
+            try:
+                # Autocommit, so the SETs apply to the SELECT that follows.
+                conn.autocommit = True
+                cur = conn.cursor()
+                try:
+                    cur.execute(READ_ONLY_SQL)
+                    for sql in HNSW_SETTINGS_SQL:
+                        cur.execute(sql)
+                    cur.execute(NEAREST_SQL, (literal, literal, k))
+                    rows = cur.fetchall()
+                    return [_to_hit(row) for row in rows]
+                finally:
+                    cur.close()
+            finally:
+                conn.close()
+        except Exception as exc:
+            # Only the exception class name: driver messages can echo the DSN.
+            # `from None` also keeps the original out of any logged traceback.
+            raise PhotoSourceUnavailable(
+                f"photo database unavailable ({type(exc).__name__})"
+            ) from None
+
+
+class FakePhotoSource:
+    """Supported test double for PhotoSource, for tests and development.
+
+    Ignores the query vector and returns up to k of its hits, best similarity first.
+    """
+
+    def __init__(self, hits: list[PhotoHit]):
+        self._hits = list(hits)
+
+    def nearest(self, vector: list[float], k: int) -> list[PhotoHit]:
+        return sorted(self._hits, key=lambda h: h.similarity, reverse=True)[:k]
 
 
 def format_inspection(result: dict) -> str:
