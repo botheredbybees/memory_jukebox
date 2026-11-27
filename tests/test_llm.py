@@ -9,6 +9,7 @@ from jukebox.llm import (
     ModelUnavailable,
     UnusableReply,
     parse_json_reply,
+    validate_vector,
 )
 
 
@@ -165,3 +166,47 @@ def test_real_outages_raise_plain_model_unavailable(response, error):
         GenerateClient("http://model.test", "m1", post=post).generate_json("hi")
     assert not isinstance(excinfo.value, UnusableReply)
     assert "model.test" not in str(excinfo.value)
+
+
+# ---- validate_vector ---------------------------------------------------------
+
+BAD_VECTORS = [
+    pytest.param([0.5, float("nan")], id="nan"),
+    pytest.param([0.5, float("inf")], id="inf"),
+    pytest.param([0.5, float("-inf")], id="-inf"),
+    pytest.param([0.5, "0.25"], id="string"),
+    pytest.param([0.5, None], id="none"),
+    pytest.param([0.5, True], id="bool"),
+    pytest.param([0.5, [0.25]], id="nested-list"),
+    pytest.param([], id="empty"),
+    pytest.param("not a list", id="non-list"),
+    pytest.param(None, id="none-vector"),
+    pytest.param([0.5, 1e39], id="over-range"),
+    pytest.param([0.5, -1e39], id="over-range-negative"),
+]
+
+
+@pytest.mark.parametrize("vector", BAD_VECTORS)
+def test_validate_vector_rejects_bad_vectors_without_a_url(vector):
+    with pytest.raises(UnusableReply) as info:
+        validate_vector(vector)
+    assert "http" not in str(info.value)
+
+
+def test_validate_vector_returns_floats_for_a_valid_list():
+    out = validate_vector([1, 0.5, -2, 3.4028234663852886e38])
+    assert out == [1.0, 0.5, -2.0, 3.4028234663852886e38]
+    assert all(type(x) is float for x in out)
+
+
+@pytest.mark.parametrize("vector", [[0.5, float("nan")], []])
+def test_embed_raises_unusable_reply_for_a_bad_vector(vector):
+    post = RecordingPost(FakeResponse({"embeddings": [vector]}))
+    with pytest.raises(UnusableReply):
+        EmbedClient("http://model.test", "embedder", post=post).embed("x")
+
+
+def test_embed_returns_floats():
+    post = RecordingPost(FakeResponse({"embeddings": [[1, 2]]}))
+    out = EmbedClient("http://model.test", "embedder", post=post).embed("x")
+    assert out == [1.0, 2.0] and all(type(x) is float for x in out)

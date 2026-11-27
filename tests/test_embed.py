@@ -9,6 +9,19 @@ from jukebox.store import SongTags, blob_to_vector, tags_for
 from jukebox.tagger import UNUSABLE_STREAK_LIMIT
 
 
+BAD_VECTORS = [
+    [1.0, float("nan")],
+    [1.0, float("inf")],
+    [1.0, float("-inf")],
+    [1.0, "x"],
+    [1.0, None],
+    [1.0, True],
+    [1.0, [2.0]],
+    [1.0, 1e39],
+    [],
+]
+
+
 class FakeEmbed:
     """Stands in for EmbedClient. Call numbers are 1-based.
 
@@ -25,10 +38,13 @@ class FakeEmbed:
         self.always_fail = always_fail
         self.always_unusable = always_unusable
         self.texts = []
+        self.vector_on = {}  # 1-based call number -> vector to return instead
 
     def embed(self, text):
         self.texts.append(text)
         n = len(self.texts)
+        if n in self.vector_on:
+            return self.vector_on[n]
         if self.always_fail or n in self.fail_on:
             raise ModelUnavailable("down")
         if self.always_unusable or n in self.unusable_on:
@@ -141,6 +157,26 @@ def test_embed_song_empty_vector_is_unusable_and_stores_nothing(store):
     assert vector_ids(store) == set()
 
 
+@pytest.mark.parametrize("bad", BAD_VECTORS)
+def test_embed_song_rejects_a_bad_vector_and_writes_no_row(store, bad):
+    tag(store, 1)
+    client = FakeEmbed()
+    client.vector_on = {1: bad}
+    with pytest.raises(UnusableReply):
+        embed_song(store, 1, client)
+    assert vector_ids(store) == set()
+
+
+def test_embed_song_validates_before_the_dimension_check(store):
+    tag(store, 1)
+    tag(store, 2)
+    embed_song(store, 1, FakeEmbed(dim=4))
+    client = FakeEmbed()
+    client.vector_on = {1: [1.0, float("nan")]}  # wrong dim and bad: unusable wins
+    with pytest.raises(UnusableReply):
+        embed_song(store, 2, client)
+
+
 # ---- embed_pending -----------------------------------------------------------
 
 def test_embed_pending_skips_embedded_and_untagged(store):
@@ -188,6 +224,17 @@ def test_embed_pending_continues_past_an_unusable_reply(store):
     # the bad song is retried on the next run
     again = embed_pending(store, FakeEmbed())
     assert again.embedded == 1 and vector_ids(store) == {10, 11, 12}
+
+
+def test_embed_pending_skips_a_song_whose_vector_has_a_nan(store):
+    add_tagged_songs(store, (10, 11, 12))
+    client = FakeEmbed()
+    client.vector_on = {1: [1.0, float("nan"), 1.0, 1.0]}
+    stats = embed_pending(store, client)
+    assert stats.unusable == 1
+    assert stats.embedded == 2
+    assert stats.stopped_unavailable is False and stats.stopped_unusable is False
+    assert vector_ids(store) == {11, 12}
 
 
 def test_embed_pending_stops_after_ten_consecutive_unusable_replies(store):

@@ -4,6 +4,7 @@ Every failure of a model call raises ModelUnavailable; nothing is swallowed.
 """
 
 import json
+import math
 import re
 
 import requests
@@ -43,6 +44,28 @@ def parse_json_reply(text: str) -> dict:
             return value
         start = text.find("{", start + 1)
     raise ValueError("no JSON object in model reply")
+
+
+FLOAT32_MAX = 3.4028234663852886e38
+
+
+def validate_vector(vector) -> list[float]:
+    """Return the embedding as a list of floats, or raise UnusableReply.
+
+    Rejects anything that would corrupt similarity scores or fail on storage:
+    not a list, empty, a non-number or bool entry, NaN or infinite entries,
+    and entries too large for float32 (which would become inf when stored).
+    """
+    if not isinstance(vector, list) or not vector:
+        raise UnusableReply("embedding is not a non-empty list")
+    out: list[float] = []
+    for x in vector:
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            raise UnusableReply("embedding has a non-numeric entry")
+        if not math.isfinite(x) or abs(x) > FLOAT32_MAX:
+            raise UnusableReply("embedding has a non-finite or out-of-range entry")
+        out.append(float(x))
+    return out
 
 
 def _base_url(host: str) -> str:
@@ -95,4 +118,4 @@ class EmbedClient:
         embeddings = payload.get("embeddings")
         if not isinstance(embeddings, list) or not embeddings or not isinstance(embeddings[0], list):
             raise ModelUnavailable("reply has no embedding")
-        return embeddings[0]
+        return validate_vector(embeddings[0])

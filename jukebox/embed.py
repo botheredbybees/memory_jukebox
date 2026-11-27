@@ -4,7 +4,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from jukebox.llm import EmbedClient, ModelUnavailable, UnusableReply
+from jukebox.llm import EmbedClient, ModelUnavailable, UnusableReply, validate_vector
 from jukebox.store import SongTags, tags_for, vector_to_blob
 from jukebox.tagger import UNUSABLE_STREAK_LIMIT, load_song
 
@@ -37,9 +37,11 @@ def embed_song(conn: sqlite3.Connection, song_id: int, client: EmbedClient) -> N
     tags = tags_for(conn, song_id)
     if not tags.imagery and not tags.themes:
         raise ValueError(f"song {song_id} has no tags to embed")
-    vector = client.embed(song_text(song, tags))
-    if not vector:
-        raise UnusableReply(f"song {song_id}: model returned an empty embedding")
+    try:
+        # The client validates too; this guards any other client object.
+        vector = validate_vector(client.embed(song_text(song, tags)))
+    except UnusableReply as exc:
+        raise UnusableReply(f"song {song_id}: {exc}") from exc
     others = {
         r[0] for r in conn.execute(
             "SELECT DISTINCT dim FROM song_vectors WHERE song_id != ?", (song_id,)
