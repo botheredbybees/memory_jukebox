@@ -6,6 +6,7 @@
   const SLIDE_MS = 7000;       // time each photo stays up while the song plays
   const SKIP_BEFORE_S = 30;    // picking another song before this counts as a skip
   const NO_PHOTOS = "No photos matched this song.";
+  const AUDIO_FAILED = "This song's audio could not be loaded.";
 
   const $ = (id) => document.getElementById(id);
   const root = $("jukebox");
@@ -21,8 +22,15 @@
   let timer = null;
   let pickToken = 0;           // lets a slow reply for an older pick be ignored
   let votes = {};              // photo_id -> "thumb_up" | "thumb_down", this song only
+  let picking = false;         // a pick request is in flight: other clicks are ignored
+  let audioFailed = false;     // this song's audio did not load, so it never played
+  let serverNote = "";         // the note that came with the photos
 
   function showError(message) { $("error").textContent = message || ""; }
+
+  function renderNote() {
+    $("note").textContent = [audioFailed ? AUDIO_FAILED : "", serverNote].filter(Boolean).join(" ");
+  }
 
   async function api(path, body) {
     let resp;
@@ -79,14 +87,28 @@
   // ---- picking a song -------------------------------------------------------
 
   async function pick(song) {
-    if (songId !== null && !audio.ended && audio.currentTime < SKIP_BEFORE_S) log("skip");
+    // Clicking the song already loaded, or any song while a pick is in flight, does nothing.
+    if (picking || song.song_id === songId) return;
+    picking = true;
+    try {
+      await loadSong(song);
+    } finally {
+      picking = false;
+    }
+  }
+
+  async function loadSong(song) {
+    // A song whose audio never loaded was not played, so it cannot be skipped.
+    if (songId !== null && !audioFailed && !audio.ended && audio.currentTime < SKIP_BEFORE_S) log("skip");
+    audioFailed = false;
     stopReel();
     const token = ++pickToken;
     songId = song.song_id;
     votes = {};
     matches = [];
     showError("");
-    $("note").textContent = "Finding photos...";
+    serverNote = "Finding photos...";
+    renderNote();
     $("song-title").textContent = song.title;
     $("song-by").textContent = [song.artist, song.album].filter(Boolean).join(" / ");
     $("reel").hidden = true;
@@ -100,12 +122,13 @@
     try {
       data = await api("api/pick", { song_id: song.song_id });
     } catch (e) {
-      if (token === pickToken) { $("note").textContent = ""; showError("No photos: " + e.message); }
+      if (token === pickToken) { serverNote = ""; renderNote(); showError("No photos: " + e.message); }
       return;
     }
     if (token !== pickToken) return;  // another song was picked meanwhile
     matches = data.matches;
-    $("note").textContent = data.note || (matches.length ? "" : NO_PHOTOS);
+    serverNote = data.note || (matches.length ? "" : NO_PHOTOS);
+    renderNote();
     if (matches.length) startReel();
   }
 
@@ -121,7 +144,7 @@
 
   function startTimer() {
     stopReel();
-    timer = setInterval(() => { if (!audio.paused) show(index + 1); }, SLIDE_MS);
+    timer = setInterval(() => { if (!audio.paused || audioFailed) show(index + 1); }, SLIDE_MS);
   }
 
   function stopReel() {
@@ -190,6 +213,11 @@
 
   // ---- wiring ---------------------------------------------------------------
 
+  audio.addEventListener("error", () => {
+    if (songId === null) return;
+    audioFailed = true;  // the reel now advances on the timer alone
+    renderNote();
+  });
   $("search-form").addEventListener("submit", search);
   $("prev").addEventListener("click", () => step(-1));
   $("next").addEventListener("click", () => step(1));

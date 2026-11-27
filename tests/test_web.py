@@ -13,6 +13,7 @@ from jukebox.match import Weights
 from jukebox.photos import FakePhotoSource, PhotoHit, PhotoSourceUnavailable
 from jukebox.service import EMBED_DOWN_NOTE, PHOTO_DOWN_NOTE
 
+STATIC = "/jukebox-static"  # the blueprint's static URL; never the host's own /static
 AUDIO = b"ID3" + bytes(range(200))  # 203 bytes of pretend mp3
 
 
@@ -75,7 +76,7 @@ def build_app(tmp_path, music_root, *, prefix="", testing=True, **kw):
     kw.setdefault("source", photos())
     kw.setdefault("photo_url", host_photo_url)
     bp = web.make_blueprint(db_path=tmp_path / "music.db", music_root=music_root, **kw)
-    app = Flask("host", static_folder=None)  # the host's own /static would shadow ours
+    app = Flask("host")  # a default host: it has its own /static route
     app.test_client_class = BufferedClient
     app.config.update(TESTING=testing, PROPAGATE_EXCEPTIONS=False)
     app.register_blueprint(bp, url_prefix=prefix or None)
@@ -514,7 +515,7 @@ def test_api_responses_are_no_store_and_nosniff(store, client, music_root):
 
 
 def test_page_and_static_are_nosniff(client):
-    for path in ("/", "/static/jukebox.js", "/static/jukebox.css"):
+    for path in ("/", f"{STATIC}/jukebox.js", f"{STATIC}/jukebox.css"):
         assert client.get(path).headers["X-Content-Type-Options"] == "nosniff"
 
 
@@ -547,15 +548,34 @@ def test_page_base_follows_the_mount_prefix(store, tmp_path, music_root):
     assert resp.status_code == 200
     assert 'data-base="/jukebox/"' in resp.get_data(as_text=True)
     assert app.test_client().get("/jukebox/api/songs?q=harbour").status_code == 200
-    assert app.test_client().get("/jukebox/static/jukebox.js").status_code == 200
+    assert app.test_client().get(f"/jukebox{STATIC}/jukebox.js").status_code == 200
+
+
+def test_page_works_in_a_default_host_mounted_at_the_root(store, tmp_path, music_root):
+    """A normal Flask app has its own /static route; the page must not depend on it."""
+    bp = web.make_blueprint(db_path=tmp_path / "music.db", music_root=music_root, gen=FakeGen(),
+                            emb=FakeEmb(), source=photos(), photo_url=host_photo_url)
+    host = Flask(__name__)  # default static folder and route
+    host.test_client_class = BufferedClient
+    host.register_blueprint(bp)  # root mount, no url_prefix
+    client = host.test_client()
+    page = client.get("/")
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    for name, mimetype in (("jukebox.css", "text/css"), ("jukebox.js", "text/javascript")):
+        assert f'"{STATIC}/{name}"' in html
+        asset = client.get(f"{STATIC}/{name}")
+        assert asset.status_code == 200
+        assert asset.mimetype in (mimetype, "application/javascript")
+        assert len(asset.data) > 100
 
 
 def test_static_assets_are_served(client):
-    js = client.get("/static/jukebox.js")
-    css = client.get("/static/jukebox.css")
+    js = client.get(f"{STATIC}/jukebox.js")
+    css = client.get(f"{STATIC}/jukebox.css")
     assert js.status_code == 200 and css.status_code == 200
     html = client.get("/").get_data(as_text=True)
-    assert "/static/jukebox.js" in html and "/static/jukebox.css" in html
+    assert f"{STATIC}/jukebox.js" in html and f"{STATIC}/jukebox.css" in html
 
 
 PACKAGE = Path(web.__file__).parent
@@ -583,6 +603,14 @@ def test_js_never_uses_inner_html():
 def test_js_has_no_hard_coded_mount_path():
     text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
     assert "/jukebox" not in text
+
+
+def test_js_guards_repeat_picks_and_handles_audio_errors():
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    assert "song.song_id === songId" in text  # re-picking the loaded song does nothing
+    assert "if (picking" in text and "finally" in text  # one pick in flight at a time
+    assert 'audio.addEventListener("error"' in text  # a failed audio load is noticed
+    assert "!audioFailed" in text  # and the failed song is not logged as skipped
 
 
 def test_front_end_files_stay_small():

@@ -64,7 +64,7 @@ def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb:
                    weights: Weights = Weights()) -> Blueprint:
     """Build the blueprint. `photo_url(rel_path)` is the host's link to a photo."""
     bp = Blueprint("jukebox", __name__, template_folder="templates",
-                   static_folder="static", static_url_path="/static")
+                   static_folder="static", static_url_path="/jukebox-static")
     api_views = {"songs", "pick", "audio", "log"}
 
     @contextmanager
