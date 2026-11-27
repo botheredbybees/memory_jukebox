@@ -107,7 +107,7 @@ Gates Tasks 6 and 9. Its output is a short written finding, not code in the repo
   - `class ModelUnavailable(Exception)`.
   - `parse_json_reply(text: str) -> dict`: strips code fences, takes the first balanced `{...}`; raises `ValueError` if none.
   - `GenerateClient(host: str, model: str, *, post=requests.post, timeout: float = 120)` with `generate_json(prompt: str) -> dict`: POST `/api/generate` with `stream=false`, `think=false`; any connection error, timeout, HTTP 5xx or `ValueError` becomes `ModelUnavailable`.
-  - `EmbedClient(host: str, model: str, *, post=requests.post, timeout: float = 60)` with `embed(text: str) -> list[float]` (POST `/api/embeddings`), same error rule.
+  - `EmbedClient(host: str, model: str, *, post=requests.post, timeout: float = 60)` with `embed(text: str) -> list[float]`: POST `/api/embed` with body `{"model": model, "input": [text]}` and return `embeddings[0]`; send the text unchanged with no task prefix, because that is exactly how the photo vectors were made (the photo pipeline embeds with `nomic-embed-text` via `/api/embed`, no prefix). Same error rule.
 - Produces in `tagger.py`:
   - `load_song(conn, song_id: int) -> dict`: the `songs` row plus `biography` (from `artists`) and `album_review` (from `album_reviews` on `album_folder`); every later function takes this dict.
   - `tier_for(song: dict) -> int`: 1 if lyrics have at least one non-timestamp line; else 2 if `biography` or `album_review` present; else 3.
