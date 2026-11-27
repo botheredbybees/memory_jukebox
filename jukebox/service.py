@@ -71,26 +71,34 @@ def search_songs(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict
     q = q.strip()
     if not q:
         return []
-    pattern = _like_pattern(q)
+    # No lyrics here: only the (at most `limit`) songs returned need them. The
+    # starred lookup is a derived table, computed once, not a subquery per row.
     rows = conn.execute(
-        "SELECT s.song_id, s.title, s.artist, s.album, s.release_year, s.lyrics, "
-        "  (SELECT MAX(l.id) FROM listen_log l "
-        "   WHERE l.song_id = s.song_id AND l.event = 'star') AS last_star "
+        "SELECT s.song_id, s.title, s.artist, s.album, s.release_year "
         "FROM songs s "
+        "LEFT JOIN (SELECT song_id, MAX(id) AS last_star FROM listen_log "
+        "           WHERE event = 'star' GROUP BY song_id) st ON st.song_id = s.song_id "
         "WHERE s.title LIKE :pat ESCAPE '\\' OR s.artist LIKE :pat ESCAPE '\\' "
         "   OR s.album LIKE :pat ESCAPE '\\' "
-        "ORDER BY last_star IS NULL, last_star DESC, "
+        "ORDER BY st.last_star IS NULL, st.last_star DESC, "
         "         s.artist COLLATE NOCASE, s.title COLLATE NOCASE, s.song_id "
         "LIMIT :lim",
-        {"pat": pattern, "lim": limit},
+        {"pat": _like_pattern(q), "lim": limit},
     ).fetchall()
+    if not rows:
+        return []
+    marks = ", ".join("?" * len(rows))
+    lyrics = dict(conn.execute(
+        f"SELECT song_id, lyrics FROM songs WHERE song_id IN ({marks})",
+        [row[0] for row in rows],
+    ))
     return [
         {
             "song_id": song_id, "title": title, "artist": artist, "album": album,
             "release_year": year,
-            "has_lyrics": bool(lyrics_text({"lyrics": lyrics})),
+            "has_lyrics": bool(lyrics_text({"lyrics": lyrics[song_id]})),
         }
-        for song_id, title, artist, album, year, lyrics, _ in rows
+        for song_id, title, artist, album, year in rows
     ]
 
 

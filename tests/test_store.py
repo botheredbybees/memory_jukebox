@@ -103,3 +103,19 @@ def test_need_returns_value_when_set(monkeypatch, tmp_path):
 def test_music_ingest_importable_alongside_package():
     import jukebox.store  # noqa: F401
     import music_ingest  # noqa: F401
+
+
+def test_listen_log_index_exists_and_reopening_is_idempotent(tmp_path):
+    path = tmp_path / "music.db"
+    open_store(path).close()
+    conn = open_store(path)  # second open must not fail on the existing index
+    try:
+        rows = conn.execute(
+            "SELECT tbl_name, sql FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'idx_listen_log_event_song'"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 1
+    assert rows[0][0] == "listen_log"
+    assert "(event, song_id)" in rows[0][1]

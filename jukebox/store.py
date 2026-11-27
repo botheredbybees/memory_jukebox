@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS listen_log (
     photo_id TEXT
 );
 
+CREATE INDEX IF NOT EXISTS idx_listen_log_event_song ON listen_log (event, song_id);
+
 CREATE TABLE IF NOT EXISTS album_reviews (
     album_folder TEXT PRIMARY KEY,
     review       TEXT

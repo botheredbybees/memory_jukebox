@@ -1,6 +1,7 @@
 """Tests for the service layer. All data is invented; models and photos are fakes."""
 
 import random
+import re
 import sqlite3
 
 import pytest
@@ -220,6 +221,62 @@ def test_search_orders_starred_first(store):
     assert ordered[2:] == [i for i in plain if i not in (4, 5)]
     record_event(store, 5, "star")  # starred again, now the most recent
     assert [r["song_id"] for r in search_songs(store, "e")][:2] == [5, 4]
+
+
+def traced_search(store, q, limit):
+    """Run search_songs and return (results, the SELECT statements it executed)."""
+    statements = []
+    store.set_trace_callback(statements.append)
+    try:
+        found = search_songs(store, q, limit=limit)
+    finally:
+        store.set_trace_callback(None)
+    return found, [t for t in statements if t.lstrip().upper().startswith("SELECT")]
+
+
+def add_many(store, n=50):
+    store.executemany(
+        "INSERT INTO songs (song_id, title, artist, lyrics) VALUES (?, ?, 'Many', 'a lyric line')",
+        [(100 + i, f"Song {i:03d}") for i in range(n)],
+    )
+    store.commit()
+
+
+def test_search_runs_two_statements_whatever_the_match_count(store):
+    add_many(store, 50)
+    record_event(store, 110, "star")
+    for limit in (5, 100):
+        found, selects = traced_search(store, "Many", limit)
+        assert len(found) == min(limit, 50)
+        assert len(selects) == 2
+
+
+def test_search_first_statement_does_not_read_lyrics(store):
+    add_many(store, 50)
+    _, selects = traced_search(store, "Many", 5)
+    assert "lyrics" not in selects[0].lower()
+    assert "lyrics" in selects[1].lower()
+    # no correlated MAX(...) subquery per row: the star lookup is a derived table
+    assert "(select max" not in selects[0].lower()
+
+
+def test_search_fetches_lyrics_only_for_the_returned_songs(store):
+    add_many(store, 50)
+    found, selects = traced_search(store, "Many", 5)
+    assert len(found) == 5
+    second = selects[1]
+    in_list = second[second.upper().index(" IN ("):]
+    if "?" in in_list:  # the driver did not expand the parameters
+        assert in_list.count("?") == len(found)
+    else:
+        ids = [int(n) for n in re.findall(r"\d+", in_list)]
+        assert sorted(ids) == sorted(r["song_id"] for r in found)
+    assert all(r["has_lyrics"] for r in found)
+
+
+def test_search_with_no_match_runs_one_statement(store):
+    _, selects = traced_search(store, "zzzz-no-such", 5)
+    assert len(selects) == 1
 
 
 def test_search_has_lyrics_only_for_real_lines(store):
