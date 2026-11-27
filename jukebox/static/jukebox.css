@@ -1,0 +1,38 @@
+:root {
+  --bg: #faf8f5;
+  --fg: #231f1c;
+  --muted: #6b645e;
+  --accent: #8a4b2d;
+  --panel: #fff;
+  --line: #d9d2ca;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #1b1815; --fg: #f0ebe5; --muted: #a39b93; --accent: #e0a07c; --panel: #26221e; --line: #3d3731; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
+main { display: grid; grid-template-columns: minmax(16rem, 22rem) 1fr; gap: 1.5rem; max-width: 70rem; margin: 0 auto; padding: 1rem; }
+@media (max-width: 48rem) { main { grid-template-columns: 1fr; } }
+h1 { font-size: 1.3rem; margin: 0 0 .75rem; }
+h2 { font-size: 1.2rem; margin: 0; }
+label { display: block; color: var(--muted); font-size: .9rem; }
+input[type=search] { width: 100%; padding: .5rem; margin: .25rem 0 .5rem; font: inherit; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--fg); }
+button { font: inherit; padding: .4rem .8rem; border: 1px solid var(--accent); border-radius: 4px; background: var(--panel); color: var(--accent); cursor: pointer; }
+button:hover { background: var(--accent); color: var(--bg); }
+button[aria-pressed="true"] { background: var(--accent); color: var(--bg); }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+ul { list-style: none; margin: 0; padding: 0; }
+#results li { margin: 0 0 .25rem; }
+#results button { width: 100%; text-align: left; color: var(--fg); border-color: var(--line); }
+#results button small { display: block; color: var(--muted); }
+#song-by, #note, #search-status { color: var(--muted); margin: .25rem 0; }
+#error { color: #b3261e; margin: .25rem 0; }
+audio { width: 100%; margin: .75rem 0 .5rem; }
+.frame { position: relative; aspect-ratio: 4 / 3; background: #000; border-radius: 6px; overflow: hidden; margin-top: .75rem; }
+.frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: 0; transition: opacity 1.2s ease; }
+.frame img.shown { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .frame img { transition: none; } }
+#caption { min-height: 3rem; margin: .5rem 0; }
+.badge { display: inline-block; margin-left: .5rem; padding: 0 .5rem; border: 1px solid var(--muted); border-radius: 1rem; font-size: .8rem; color: var(--muted); }
+.controls { display: flex; flex-wrap: wrap; gap: .5rem; }
+[hidden] { display: none !important; }

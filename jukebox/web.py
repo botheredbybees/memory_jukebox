@@ -1,0 +1,167 @@
+"""The jukebox web blueprint: a page, a small JSON API and an audio stream.
+
+`make_blueprint` returns a Flask Blueprint for an existing app to register; this
+module has no app, no config and no global state. Each request opens its own
+SQLite connection and closes it again. No response carries a file path, the music
+root, a connection string, an exception message or a traceback. Programming
+errors are not caught here: the host app turns them into its own 500 page.
+"""
+
+import mimetypes
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Callable
+
+from flask import Blueprint, jsonify, render_template, request, send_file
+
+import music_ingest
+from jukebox.llm import EmbedClient, GenerateClient
+from jukebox.match import Weights
+from jukebox.photos import PhotoSource
+from jukebox.service import pick_song, record_event, search_songs
+from jukebox.store import open_store
+
+DEFAULT_LIMIT = 20
+MAX_ID = 2 ** 63 - 1  # SQLite integers are signed 64-bit
+MAX_PHOTO_ID_LEN = 200
+AUDIO_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4"}  # the rest come from mimetypes
+
+
+def _error(message: str, status: int):
+    return jsonify({"error": message}), status
+
+
+def _audio_mimetype(suffix: str) -> str:
+    if suffix in AUDIO_TYPES:
+        return AUDIO_TYPES[suffix]
+    guess = mimetypes.guess_type("x" + suffix)[0]
+    return guess if guess and guess.startswith("audio/") else "application/octet-stream"
+
+
+def _audio_file(conn, music_root: Path, song_id: int) -> Path | None:
+    """The song's audio file, or None unless it is a real audio file inside music_root.
+
+    The stored path is resolved first (so `..` and symlinks are followed), then
+    judged: the result must lie inside the resolved root. Nothing says which
+    check failed. A relative stored path is read relative to the root.
+    """
+    row = conn.execute("SELECT audio_path FROM songs WHERE song_id = ?", (song_id,)).fetchone()
+    if row is None or not row[0]:
+        return None
+    try:
+        root = music_root.resolve()
+        stored = Path(row[0])
+        resolved = (stored if stored.is_absolute() else root / stored).resolve(strict=True)
+        ok = (resolved.is_relative_to(root) and resolved.is_file()
+              and resolved.suffix.lower() in music_ingest.AUDIO_EXTS)
+    except (OSError, ValueError, TypeError, RuntimeError):  # missing file, NUL byte, blob, loop
+        return None
+    return resolved if ok else None
+
+
+def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb: EmbedClient,
+                   source: PhotoSource, photo_url: Callable[[str], str],
+                   weights: Weights = Weights()) -> Blueprint:
+    """Build the blueprint. `photo_url(rel_path)` is the host's link to a photo."""
+    bp = Blueprint("jukebox", __name__, template_folder="templates",
+                   static_folder="static", static_url_path="/static")
+    api_views = {"songs", "pick", "audio", "log"}
+
+    @contextmanager
+    def db():
+        conn = open_store(db_path)  # per request: SQLite connections belong to one thread
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @bp.after_request
+    def add_headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        if request.endpoint and request.endpoint.rpartition(".")[2] in api_views:
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def song_request():
+        """(body, song_id, None) for a valid JSON post, else (None, None, error response).
+        The content-type check stops cross-site form posts: the app has no login."""
+        if not request.is_json:
+            return None, None, _error("JSON body required", 415)
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return None, None, _error("a JSON object is required", 400)
+        song_id = body.get("song_id")
+        if isinstance(song_id, bool) or not isinstance(song_id, int) or not 0 <= song_id <= MAX_ID:
+            return None, None, _error("song_id must be an integer", 400)
+        return body, song_id, None
+
+    @bp.get("/")
+    def index():
+        return render_template("jukebox.html")
+
+    @bp.get("/api/songs")
+    def songs():
+        try:
+            limit = int(request.args.get("limit", DEFAULT_LIMIT))
+        except ValueError:
+            return _error("limit must be an integer", 400)
+        with db() as conn:
+            return jsonify({"songs": search_songs(conn, request.args.get("q", ""), limit)})
+
+    @bp.post("/api/pick")
+    def pick():
+        _, song_id, err = song_request()
+        if err:
+            return err
+        with db() as conn:
+            try:
+                result = pick_song(conn, song_id, gen=gen, emb=emb, source=source,
+                                   weights=weights)
+            except LookupError:
+                return _error("unknown song", 404)
+        try:
+            matches = [{
+                "photo_url": photo_url(m.photo.rel_path),
+                "photo_id": m.photo.photo_id,
+                "taken_at": m.photo.taken_at,
+                "description": m.photo.description,
+                "score": round(m.score, 4),
+                "reason": list(m.reason),
+                "confidence": m.confidence,
+            } for m in result.matches]
+        except Exception:  # the host's callable: its failure must not leak
+            return _error("photo link unavailable", 502)
+        return jsonify({"song": result.song, "tier": result.tier, "note": result.note,
+                        "matches": matches})
+
+    @bp.get("/api/audio/<int:song_id>")
+    def audio(song_id):
+        with db() as conn:
+            path = _audio_file(conn, music_root, song_id)
+        if path is None:
+            return _error("unknown song", 404)
+        # download_name keeps the real file name out of the headers.
+        return send_file(path, mimetype=_audio_mimetype(path.suffix.lower()), conditional=True,
+                         download_name="audio" + path.suffix.lower())
+
+    @bp.post("/api/log")
+    def log():
+        body, song_id, err = song_request()
+        if err:
+            return err
+        event, photo_id = body.get("event"), body.get("photo_id")
+        if not isinstance(event, str):
+            return _error("event must be a string", 400)
+        if photo_id is not None and (not isinstance(photo_id, str)
+                                     or len(photo_id) > MAX_PHOTO_ID_LEN):
+            return _error("photo_id must be a short string or null", 400)
+        with db() as conn:
+            if conn.execute("SELECT 1 FROM songs WHERE song_id = ?", (song_id,)).fetchone() is None:
+                return _error("unknown song", 404)
+            try:
+                record_event(conn, song_id, event, photo_id)
+            except ValueError:
+                return _error("invalid log event", 400)
+        return jsonify({"ok": True})
+
+    return bp

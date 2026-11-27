@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Jukebox</title>
+<link rel="stylesheet" href="{{ url_for('jukebox.static', filename='jukebox.css') }}">
+</head>
+<body>
+<main id="jukebox" data-base="{{ url_for('jukebox.index') }}">
+  <section class="songs" aria-label="Find a song">
+    <h1>Memory Jukebox</h1>
+    <form id="search-form" role="search">
+      <label for="q">Search by title, artist or album</label>
+      <input id="q" type="search" autocomplete="off">
+      <button type="submit">Search</button>
+    </form>
+    <p id="search-status" role="status"></p>
+    <ul id="results"></ul>
+  </section>
+
+  <section class="player" aria-label="Now playing">
+    <h2 id="song-title">Pick a song to begin</h2>
+    <p id="song-by"></p>
+    <audio id="audio" controls preload="none"></audio>
+    <button type="button" id="star" hidden>Star this song</button>
+    <p id="note"></p>
+    <p id="error" role="alert"></p>
+
+    <div class="reel" id="reel" hidden>
+      <div class="frame">
+        <img id="photo-a" alt="">
+        <img id="photo-b" alt="">
+      </div>
+      <p id="caption" aria-live="polite"></p>
+      <div class="controls">
+        <button type="button" id="prev">Previous</button>
+        <button type="button" id="next">Next</button>
+        <button type="button" id="up" aria-label="Good match">Thumbs up</button>
+        <button type="button" id="down" aria-label="Poor match">Thumbs down</button>
+      </div>
+    </div>
+  </section>
+</main>
+<script src="{{ url_for('jukebox.static', filename='jukebox.js') }}" defer></script>
+</body>
+</html>

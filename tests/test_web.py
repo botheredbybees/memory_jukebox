@@ -1,0 +1,597 @@
+"""Tests for the Flask blueprint. All data is invented; models, photos and audio are fakes."""
+
+import re
+from pathlib import Path
+
+import pytest
+from flask import Flask
+from flask.testing import FlaskClient
+
+from jukebox import web
+from jukebox.llm import ModelUnavailable
+from jukebox.match import Weights
+from jukebox.photos import FakePhotoSource, PhotoHit, PhotoSourceUnavailable
+from jukebox.service import EMBED_DOWN_NOTE, PHOTO_DOWN_NOTE
+
+AUDIO = b"ID3" + bytes(range(200))  # 203 bytes of pretend mp3
+
+
+class FakeGen:
+    model = "fake-gen"
+
+    def generate_json(self, prompt):
+        return {"imagery": ["harbour", "lamp"], "themes": ["longing"]}
+
+
+class FakeEmb:
+    model = "fake-embed"
+
+    def __init__(self, down=False):
+        self.down = down
+
+    def embed(self, text):
+        if self.down:
+            raise ModelUnavailable("down")
+        return [0.1, 0.2, 0.3, 0.4]
+
+
+class DownSource:
+    def nearest(self, vector, k):
+        raise PhotoSourceUnavailable("down")
+
+
+def hit(pid, sim=0.9, year=1987, tags=("harbour",), desc="A quay at dusk."):
+    return PhotoHit(photo_id=pid, rel_path=f"2019/{pid}.jpg",
+                    taken_at=f"{year}-06-15T10:00:00", description=desc,
+                    tags=list(tags), similarity=sim)
+
+
+def photos():
+    return FakePhotoSource([hit("p1", 0.9), hit("p2", 0.8)])
+
+
+def host_photo_url(rel_path):
+    return "/photos/" + rel_path
+
+
+@pytest.fixture
+def music_root(tmp_path):
+    root = tmp_path / "music"
+    root.mkdir()
+    return root
+
+
+class BufferedClient(FlaskClient):
+    """Reads each response fully, which also closes the audio file it streams."""
+
+    def open(self, *args, **kwargs):
+        kwargs.setdefault("buffered", True)
+        return super().open(*args, **kwargs)
+
+
+def build_app(tmp_path, music_root, *, prefix="", testing=True, **kw):
+    kw.setdefault("gen", FakeGen())
+    kw.setdefault("emb", FakeEmb())
+    kw.setdefault("source", photos())
+    kw.setdefault("photo_url", host_photo_url)
+    bp = web.make_blueprint(db_path=tmp_path / "music.db", music_root=music_root, **kw)
+    app = Flask("host", static_folder=None)  # the host's own /static would shadow ours
+    app.test_client_class = BufferedClient
+    app.config.update(TESTING=testing, PROPAGATE_EXCEPTIONS=False)
+    app.register_blueprint(bp, url_prefix=prefix or None)
+    return app
+
+
+@pytest.fixture
+def client(store, tmp_path, music_root):
+    # `store` first: it creates the database the blueprint will open.
+    return build_app(tmp_path, music_root).test_client()
+
+
+def set_audio(store, song_id, value):
+    store.execute("UPDATE songs SET audio_path = ? WHERE song_id = ?", (value, song_id))
+    store.commit()
+
+
+def put_audio(music_root, name="a.mp3", data=AUDIO):
+    path = music_root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def leaks(resp, *secrets):
+    text = resp.get_data().decode("latin-1") + "\n".join(f"{k}: {v}" for k, v in resp.headers)
+    return [s for s in secrets if str(s) in text]
+
+
+# ---- blueprint shape --------------------------------------------------------
+
+def test_blueprint_is_named_jukebox(tmp_path, music_root):
+    bp = web.make_blueprint(db_path=tmp_path / "m.db", music_root=music_root, gen=FakeGen(),
+                            emb=FakeEmb(), source=photos(), photo_url=host_photo_url)
+    assert bp.name == "jukebox"
+
+
+# ---- /api/songs -------------------------------------------------------------
+
+def test_songs_endpoint_returns_matches(store, client):
+    resp = client.get("/api/songs?q=harbour")
+    assert resp.status_code == 200
+    assert resp.is_json
+    songs = resp.get_json()["songs"]
+    assert [s["song_id"] for s in songs] == [1]
+    assert set(songs[0]) == {"song_id", "title", "artist", "album", "release_year", "has_lyrics"}
+    assert songs[0]["title"] == "Harbour Lights"
+
+
+def test_songs_empty_query_is_empty_list(store, client):
+    assert client.get("/api/songs?q=").get_json() == {"songs": []}
+    assert client.get("/api/songs").get_json() == {"songs": []}
+
+
+def test_songs_limit_applies(store, client):
+    songs = client.get("/api/songs?q=a&limit=2").get_json()["songs"]
+    assert len(songs) == 2
+
+
+@pytest.mark.parametrize("limit", ["abc", "1.5", "", "1e3"])
+def test_songs_bad_limit_is_400(store, client, limit):
+    resp = client.get(f"/api/songs?q=a&limit={limit}")
+    assert resp.status_code == 400
+    assert "error" in resp.get_json()
+
+
+# ---- /api/pick --------------------------------------------------------------
+
+def post(client, path, body, **kw):
+    return client.post(path, json=body, **kw)
+
+
+def test_pick_returns_photo_urls_reasons_and_confidence(store, client):
+    resp = post(client, "/api/pick", {"song_id": 1})
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert set(data) == {"song", "tier", "note", "matches"}
+    assert data["song"]["title"] == "Harbour Lights"
+    assert data["note"] is None
+    assert len(data["matches"]) == 2
+    for m in data["matches"]:
+        assert set(m) == {"photo_url", "photo_id", "taken_at", "description", "score",
+                          "reason", "confidence"}
+        assert m["photo_url"] == f"/photos/2019/{m['photo_id']}.jpg"
+        assert m["confidence"] in ("high", "low")
+        assert isinstance(m["reason"], list) and all(isinstance(w, str) for w in m["reason"])
+        assert isinstance(m["score"], float)
+        assert m["score"] == round(m["score"], 4)
+        assert m["description"] == "A quay at dusk."
+        assert m["taken_at"].startswith("1987-06-15")
+    assert {m["photo_id"] for m in data["matches"]} == {"p1", "p2"}
+
+
+def test_pick_uses_the_host_photo_url_callable(store, tmp_path, music_root):
+    seen = []
+
+    def url(rel):
+        seen.append(rel)
+        return "https://cdn.invalid/" + rel.upper()  # a host may return anything
+
+    app = build_app(tmp_path, music_root, photo_url=url)
+    data = post(app.test_client(), "/api/pick", {"song_id": 1}).get_json()
+    assert sorted(seen) == ["2019/p1.jpg", "2019/p2.jpg"]
+    assert {m["photo_url"] for m in data["matches"]} == {
+        "https://cdn.invalid/2019/P1.JPG", "https://cdn.invalid/2019/P2.JPG"}
+
+
+def test_pick_photo_url_failure_is_502_without_detail(store, tmp_path, music_root):
+    def url(rel):
+        raise RuntimeError("signing key at /secret/place")
+
+    resp = post(build_app(tmp_path, music_root, photo_url=url).test_client(),
+                "/api/pick", {"song_id": 1})
+    assert resp.status_code == 502
+    assert resp.get_json() == {"error": "photo link unavailable"}
+
+
+def test_pick_photo_source_down_gives_note_and_empty_matches(store, tmp_path, music_root):
+    resp = post(build_app(tmp_path, music_root, source=DownSource()).test_client(),
+                "/api/pick", {"song_id": 1})
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["matches"] == []
+    assert data["note"] == PHOTO_DOWN_NOTE
+
+
+def test_pick_embedder_down_gives_note_and_empty_matches(store, tmp_path, music_root):
+    resp = post(build_app(tmp_path, music_root, emb=FakeEmb(down=True)).test_client(),
+                "/api/pick", {"song_id": 1})
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["matches"] == []
+    assert data["note"] == EMBED_DOWN_NOTE
+
+
+def test_pick_unknown_song_is_404(store, client):
+    resp = post(client, "/api/pick", {"song_id": 999})
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "unknown song"}
+
+
+def test_pick_passes_weights_through(store, tmp_path, music_root):
+    app = build_app(tmp_path, music_root, weights=Weights(similarity=0.0, era=0.0, drift=0.0))
+    data = post(app.test_client(), "/api/pick", {"song_id": 1}).get_json()
+    assert all(m["score"] == 0.0 for m in data["matches"])
+
+
+def test_programming_errors_are_not_swallowed_or_leaked(store, tmp_path, music_root, monkeypatch):
+    def boom(*a, **kw):
+        raise RuntimeError(f"secret detail {music_root}")
+
+    monkeypatch.setattr(web, "pick_song", boom)
+    app = build_app(tmp_path, music_root, testing=False)
+    resp = post(app.test_client(), "/api/pick", {"song_id": 1})
+    assert resp.status_code == 500
+    assert leaks(resp, "secret detail", music_root, tmp_path, "Traceback", "RuntimeError") == []
+
+
+# ---- bad request bodies -----------------------------------------------------
+
+@pytest.mark.parametrize("path", ["/api/pick", "/api/log"])
+def test_post_without_json_content_type_is_415(store, client, path):
+    for kwargs in ({"data": '{"song_id": 1, "event": "play"}'},
+                   {"data": {"song_id": "1", "event": "play"}},
+                   {"data": '{"song_id": 1}', "content_type": "text/plain"}):
+        resp = client.post(path, **kwargs)
+        assert resp.status_code == 415
+        assert resp.get_json() == {"error": "JSON body required"}
+    assert store.execute("SELECT COUNT(*) FROM listen_log").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("path", ["/api/pick", "/api/log"])
+@pytest.mark.parametrize("body", [
+    {}, {"song_id": "1"}, {"song_id": True}, {"song_id": False}, {"song_id": None},
+    {"song_id": 1.0}, {"song_id": 1.5}, {"song_id": [1]}, {"song_id": 2 ** 70},
+    [1], "text", 5,
+])
+def test_bad_song_id_is_400(store, client, path, body):
+    if path == "/api/log" and isinstance(body, dict):
+        body = {**body, "event": "play"}
+    resp = post(client, path, body)
+    assert resp.status_code == 400
+    assert isinstance(resp.get_json()["error"], str)
+    assert store.execute("SELECT COUNT(*) FROM listen_log").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("path", ["/api/pick", "/api/log"])
+@pytest.mark.parametrize("raw", ["{not json", "null", "", "\xff"])
+def test_malformed_json_is_400(client, path, raw):
+    resp = client.post(path, data=raw, content_type="application/json")
+    assert resp.status_code == 400
+    assert isinstance(resp.get_json()["error"], str)
+
+
+# ---- /api/log ---------------------------------------------------------------
+
+def test_log_records_event(store, client):
+    resp = post(client, "/api/log", {"song_id": 1, "event": "thumb_up", "photo_id": "p1"})
+    assert resp.status_code == 200
+    assert resp.get_json() == {"ok": True}
+    post(client, "/api/log", {"song_id": 2, "event": "play"})
+    rows = store.execute("SELECT song_id, event, photo_id FROM listen_log ORDER BY id").fetchall()
+    assert rows == [(1, "thumb_up", "p1"), (2, "play", None)]
+
+
+def test_log_rejects_unknown_event_with_400(store, client):
+    resp = post(client, "/api/log", {"song_id": 1, "event": "explode"})
+    assert resp.status_code == 400
+    assert resp.get_json() == {"error": "invalid log event"}
+    assert store.execute("SELECT COUNT(*) FROM listen_log").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("extra", [{}, {"event": 5}, {"event": None}, {"event": ["play"]}])
+def test_log_bad_event_type_is_400(store, client, extra):
+    resp = post(client, "/api/log", {"song_id": 1, **extra})
+    assert resp.status_code == 400
+
+
+@pytest.mark.parametrize("photo_id", [5, True, ["p"], {"a": 1}, "x" * 500])
+def test_log_bad_photo_id_is_400(store, client, photo_id):
+    resp = post(client, "/api/log", {"song_id": 1, "event": "thumb_up", "photo_id": photo_id})
+    assert resp.status_code == 400
+
+
+def test_log_unknown_song_is_404(store, client):
+    resp = post(client, "/api/log", {"song_id": 999, "event": "play"})
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "unknown song"}
+
+
+def test_log_value_error_message_is_generic(store, tmp_path, music_root, monkeypatch):
+    def refuse(*a, **kw):
+        raise ValueError(f"secret {music_root}")
+
+    monkeypatch.setattr(web, "record_event", refuse)
+    resp = post(build_app(tmp_path, music_root).test_client(), "/api/log",
+                {"song_id": 1, "event": "play"})
+    assert resp.status_code == 400
+    assert resp.get_json() == {"error": "invalid log event"}
+
+
+# ---- /api/audio -------------------------------------------------------------
+
+def test_audio_supports_range_requests(store, client, music_root):
+    path = put_audio(music_root)
+    set_audio(store, 1, str(path))
+    full = client.get("/api/audio/1")
+    assert full.status_code == 200
+    assert full.headers["Accept-Ranges"] == "bytes"
+    assert full.headers["Content-Type"] == "audio/mpeg"
+    assert full.data == AUDIO
+    part = client.get("/api/audio/1", headers={"Range": "bytes=10-19"})
+    assert part.status_code == 206
+    assert part.headers["Content-Range"] == f"bytes 10-19/{len(AUDIO)}"
+    assert part.data == AUDIO[10:20]
+    tail = client.get("/api/audio/1", headers={"Range": "bytes=200-"})
+    assert tail.status_code == 206
+    assert tail.data == AUDIO[200:]
+
+
+def test_audio_unsatisfiable_range_is_416(store, client, music_root):
+    set_audio(store, 1, str(put_audio(music_root)))
+    resp = client.get("/api/audio/1", headers={"Range": "bytes=9999-"})
+    assert resp.status_code == 416
+
+
+def test_audio_unknown_song_is_404(store, client):
+    resp = client.get("/api/audio/999")
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "unknown song"}
+
+
+def test_audio_null_path_is_404(store, client):
+    resp = client.get("/api/audio/1")
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "unknown song"}
+
+
+def test_audio_relative_path_is_read_from_music_root(store, client, music_root):
+    put_audio(music_root, "Band/Album/01 Song.mp3")
+    set_audio(store, 1, "Band/Album/01 Song.mp3")
+    resp = client.get("/api/audio/1")
+    assert resp.status_code == 200
+    assert resp.data == AUDIO
+
+
+def test_audio_uppercase_extension_is_allowed(store, client, music_root):
+    set_audio(store, 1, str(put_audio(music_root, "LOUD.MP3")))
+    assert client.get("/api/audio/1").status_code == 200
+
+
+def test_audio_m4a_and_unknown_audio_types(store, client, music_root):
+    set_audio(store, 1, str(put_audio(music_root, "a.m4a")))
+    set_audio(store, 2, str(put_audio(music_root, "b.ape")))
+    assert client.get("/api/audio/1").headers["Content-Type"] == "audio/mp4"
+    assert client.get("/api/audio/2").headers["Content-Type"] == "application/octet-stream"
+
+
+def test_audio_does_not_expose_the_file_name(store, client, music_root):
+    set_audio(store, 1, str(put_audio(music_root, "private name.mp3")))
+    resp = client.get("/api/audio/1")
+    assert leaks(resp, "private name", music_root) == []
+
+
+def reject_all(monkeypatch):
+    """Make any attempt to send a file fail the request, so a 404 proves it was not opened."""
+    def boom(*a, **kw):
+        raise AssertionError("a file was opened")
+
+    monkeypatch.setattr(web, "send_file", boom)
+
+
+def assert_plain_404(resp, tmp_path, music_root):
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "unknown song"}
+    assert leaks(resp, tmp_path, music_root, "outside", "secret") == []
+
+
+def test_audio_rejects_path_outside_music_root(store, client, tmp_path, music_root, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.mp3").write_bytes(AUDIO)
+    (tmp_path / "outside.mp3").write_bytes(AUDIO)
+    reject_all(monkeypatch)
+
+    # 1. a relative path climbing out of the root
+    set_audio(store, 1, "../outside.mp3")
+    assert_plain_404(client.get("/api/audio/1"), tmp_path, music_root)
+    # 2. an absolute path elsewhere
+    set_audio(store, 2, str(outside / "secret.mp3"))
+    assert_plain_404(client.get("/api/audio/2"), tmp_path, music_root)
+    # 3. a symlink inside the root that points out of it
+    link = music_root / "link.mp3"
+    try:
+        link.symlink_to(outside / "secret.mp3")
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform cannot create symlinks")
+    set_audio(store, 3, str(link))
+    assert_plain_404(client.get("/api/audio/3"), tmp_path, music_root)
+    # 4. a symlinked directory inside the root, reached by a relative path
+    (music_root / "dirlink").symlink_to(outside)
+    set_audio(store, 4, "dirlink/secret.mp3")
+    assert_plain_404(client.get("/api/audio/4"), tmp_path, music_root)
+
+
+def test_audio_dotdot_is_judged_after_resolving(
+        store, client, tmp_path, music_root, monkeypatch):
+    put_audio(music_root, "sub/a.mp3")
+    set_audio(store, 1, "sub/../sub/a.mp3")  # normalises to a file inside the root: served
+    assert client.get("/api/audio/1").status_code == 200
+    reject_all(monkeypatch)
+    set_audio(store, 2, "sub/../../music_evil.mp3")
+    assert_plain_404(client.get("/api/audio/2"), tmp_path, music_root)
+
+
+def test_audio_rejects_sibling_folder_sharing_the_root_prefix(
+        store, client, tmp_path, music_root, monkeypatch):
+    sibling = tmp_path / "music2"  # "/x/music2" starts with "/x/music" as text
+    sibling.mkdir()
+    (sibling / "a.mp3").write_bytes(AUDIO)
+    reject_all(monkeypatch)
+    set_audio(store, 1, str(sibling / "a.mp3"))
+    assert_plain_404(client.get("/api/audio/1"), tmp_path, music_root)
+
+
+def test_audio_rejects_directory(store, client, tmp_path, music_root, monkeypatch):
+    (music_root / "folder.mp3").mkdir()
+    reject_all(monkeypatch)
+    set_audio(store, 1, str(music_root / "folder.mp3"))
+    assert_plain_404(client.get("/api/audio/1"), tmp_path, music_root)
+
+
+def test_audio_rejects_non_audio_extension(store, client, tmp_path, music_root, monkeypatch):
+    for i, name in enumerate(["notes.txt", "noext", "page.html", "a.mp3.txt"], start=1):
+        put_audio(music_root, name)
+        set_audio(store, i, str(music_root / name))
+    reject_all(monkeypatch)
+    for i in range(1, 5):
+        assert_plain_404(client.get(f"/api/audio/{i}"), tmp_path, music_root)
+
+
+def test_audio_rejects_symlink_to_non_audio_inside_root(
+        store, client, tmp_path, music_root, monkeypatch):
+    put_audio(music_root, "notes.txt")
+    link = music_root / "nice.mp3"
+    try:
+        link.symlink_to(music_root / "notes.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform cannot create symlinks")
+    set_audio(store, 1, str(link))
+    reject_all(monkeypatch)
+    assert_plain_404(client.get("/api/audio/1"), tmp_path, music_root)
+
+
+def test_audio_nonexistent_file_is_404(store, client, tmp_path, music_root):
+    set_audio(store, 1, str(music_root / "gone.mp3"))
+    set_audio(store, 2, "also/gone.mp3")
+    for i in (1, 2):
+        assert_plain_404(client.get(f"/api/audio/{i}"), tmp_path, music_root)
+
+
+def test_audio_odd_stored_values_are_404(store, client, tmp_path, music_root):
+    set_audio(store, 1, "")
+    set_audio(store, 2, "bad\x00name.mp3")
+    set_audio(store, 3, b"blob.mp3")
+    for i in (1, 2, 3):
+        assert_plain_404(client.get(f"/api/audio/{i}"), tmp_path, music_root)
+
+
+def test_audio_never_writes_under_the_music_root(store, client, music_root):
+    set_audio(store, 1, str(put_audio(music_root)))
+    before = sorted((p.name, p.stat().st_mtime_ns) for p in music_root.rglob("*"))
+    client.get("/api/audio/1")
+    client.get("/api/audio/1", headers={"Range": "bytes=0-9"})
+    assert sorted((p.name, p.stat().st_mtime_ns) for p in music_root.rglob("*")) == before
+
+
+# ---- headers ----------------------------------------------------------------
+
+def test_api_responses_are_no_store_and_nosniff(store, client, music_root):
+    set_audio(store, 1, str(put_audio(music_root)))
+    responses = [
+        client.get("/api/songs?q=harbour"),
+        client.get("/api/songs?q=a&limit=x"),
+        post(client, "/api/pick", {"song_id": 1}),
+        post(client, "/api/pick", {"song_id": 999}),
+        client.post("/api/pick", data="x"),
+        post(client, "/api/log", {"song_id": 1, "event": "play"}),
+        client.get("/api/audio/1"),
+        client.get("/api/audio/1", headers={"Range": "bytes=0-4"}),
+        client.get("/api/audio/999"),
+    ]
+    for resp in responses:
+        assert resp.headers["Cache-Control"] == "no-store"
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_page_and_static_are_nosniff(client):
+    for path in ("/", "/static/jukebox.js", "/static/jukebox.css"):
+        assert client.get(path).headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_headers_do_not_touch_the_host_apps_other_routes(tmp_path, music_root, store):
+    app = build_app(tmp_path, music_root, prefix="/jukebox")
+
+    @app.route("/other")
+    def other():
+        return "hi"
+
+    resp = app.test_client().get("/other")
+    assert "X-Content-Type-Options" not in resp.headers
+
+
+# ---- the page and its assets ------------------------------------------------
+
+def test_page_is_html_with_an_audio_element(client):
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/html"
+    html = resp.get_data(as_text=True)
+    assert "<audio" in html and "controls" in html
+    assert 'aria-live="polite"' in html
+    assert 'data-base="/"' in html
+
+
+def test_page_base_follows_the_mount_prefix(store, tmp_path, music_root):
+    app = build_app(tmp_path, music_root, prefix="/jukebox")
+    resp = app.test_client().get("/jukebox/")
+    assert resp.status_code == 200
+    assert 'data-base="/jukebox/"' in resp.get_data(as_text=True)
+    assert app.test_client().get("/jukebox/api/songs?q=harbour").status_code == 200
+    assert app.test_client().get("/jukebox/static/jukebox.js").status_code == 200
+
+
+def test_static_assets_are_served(client):
+    js = client.get("/static/jukebox.js")
+    css = client.get("/static/jukebox.css")
+    assert js.status_code == 200 and css.status_code == 200
+    html = client.get("/").get_data(as_text=True)
+    assert "/static/jukebox.js" in html and "/static/jukebox.css" in html
+
+
+PACKAGE = Path(web.__file__).parent
+FRONT_END = [PACKAGE / "templates" / "jukebox.html",
+             PACKAGE / "static" / "jukebox.js",
+             PACKAGE / "static" / "jukebox.css"]
+
+
+@pytest.mark.parametrize("path", FRONT_END, ids=lambda p: p.name)
+def test_front_end_has_no_external_urls(path):
+    text = path.read_text(encoding="utf-8")
+    assert not re.search(r"https?://", text)
+    assert "//cdn" not in text and "@import" not in text
+
+
+def test_js_never_uses_inner_html():
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in text
+    assert "outerHTML" not in text
+    assert "insertAdjacentHTML" not in text
+    assert "document.write" not in text
+    assert "eval(" not in text
+
+
+def test_js_has_no_hard_coded_mount_path():
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    assert "/jukebox" not in text
+
+
+def test_front_end_files_stay_small():
+    assert len((PACKAGE / "static" / "jukebox.js").read_text().splitlines()) <= 250
+
+
+def test_template_interpolates_only_the_base(client):
+    template = (PACKAGE / "templates" / "jukebox.html").read_text(encoding="utf-8")
+    assert re.findall(r"\{\{(.*?)\}\}", template) == [
+        " url_for('jukebox.static', filename='jukebox.css') ", " url_for('jukebox.index') ",
+        " url_for('jukebox.static', filename='jukebox.js') ",
+    ]
