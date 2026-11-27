@@ -118,3 +118,5 @@ Thumbs.db
 
 # Project specific
 music_index.db
+# Blind-trial reports (song titles and lyrics excerpts)
+trial-output/
