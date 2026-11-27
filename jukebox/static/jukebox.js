@@ -5,6 +5,7 @@
 
   const SLIDE_MS = 7000;       // time each photo stays up while the song plays
   const SKIP_BEFORE_S = 30;    // picking another song before this counts as a skip
+  const FAVOURITES_PAGE = 50;  // favourites fetched per click
   const NO_PHOTOS = "No photos matched this song.";
   const AUDIO_FAILED = "This song's audio could not be loaded.";
 
@@ -25,6 +26,9 @@
   let pickFailed = false;      // the last pick request for songId failed, so a click retries it
   let audioFailed = false;     // this song's audio did not load, so it never played
   let serverNote = "";         // the note that came with the photos
+  let listToken = 0;           // lets a slow reply for an older list (search or favourites) be ignored
+  let favShown = 0;            // favourites already in the list
+  let favLoading = false;      // a favourites page is being fetched
 
   function showError(message) { $("error").textContent = message || ""; }
 
@@ -59,15 +63,51 @@
     event.preventDefault();
     const q = $("q").value.trim();
     const list = $("results");
+    const token = ++listToken;
     list.replaceChildren();
+    $("more-button").hidden = true;
     $("search-status").textContent = "";
     if (!q) return;
     try {
       const data = await api("api/songs?limit=30&q=" + encodeURIComponent(q));
+      if (token !== listToken) return;  // another list was asked for meanwhile
       $("search-status").textContent = data.songs.length ? data.songs.length + " found" : "No songs found.";
       for (const song of data.songs) list.append(songItem(song));
     } catch (e) {
-      $("search-status").textContent = e.message;
+      if (token === listToken) $("search-status").textContent = e.message;
+    }
+  }
+
+  // "My favourites" fills the same list and status line. "Show more" appends the next
+  // page; a failed page leaves the rows already shown and the button there to retry.
+  async function loadFavourites(more) {
+    if (favLoading) return;
+    const list = $("results");
+    const token = ++listToken;
+    if (!more) {
+      list.replaceChildren();
+      favShown = 0;
+      $("search-status").textContent = "";
+    }
+    $("more-button").hidden = !more;
+    favLoading = true;
+    $("more-button").disabled = true;
+    $("favourites-button").disabled = true;
+    try {
+      const data = await api("api/favourites?limit=" + FAVOURITES_PAGE + "&offset=" + favShown);
+      if (token !== listToken) return;  // a search started meanwhile
+      for (const song of data.songs) list.append(songItem(song));
+      favShown += data.songs.length;
+      $("search-status").textContent = data.total
+        ? "Showing " + favShown + " of " + data.total + " favourites."
+        : "No favourites yet.";
+      $("more-button").hidden = !(data.songs.length && favShown < data.total);
+    } catch (e) {
+      if (token === listToken) $("search-status").textContent = e.message;
+    } finally {
+      favLoading = false;
+      $("more-button").disabled = false;
+      $("favourites-button").disabled = false;
     }
   }
 
@@ -75,7 +115,15 @@
     const li = document.createElement("li");
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = song.title;
+    if (song.favourite) {
+      const heart = document.createElement("span");
+      heart.className = "heart";
+      heart.setAttribute("role", "img");
+      heart.setAttribute("aria-label", "favourite");
+      heart.textContent = "\u2665";
+      button.append(heart, " ");
+    }
+    button.append(song.title);
     const small = document.createElement("small");
     small.textContent = [song.artist, song.album, song.release_year].filter(Boolean).join(" / ");
     button.append(small);
@@ -227,6 +275,8 @@
     renderNote();
   });
   $("search-form").addEventListener("submit", search);
+  $("favourites-button").addEventListener("click", () => loadFavourites(false));
+  $("more-button").addEventListener("click", () => loadFavourites(true));
   $("prev").addEventListener("click", () => step(-1));
   $("next").addEventListener("click", () => step(1));
   $("up").addEventListener("click", () => vote("thumb_up"));

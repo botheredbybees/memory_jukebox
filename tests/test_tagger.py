@@ -330,6 +330,121 @@ def test_batch_stops_immediately_on_a_real_outage(store):
     assert stats.last_error and "down" in stats.last_error
 
 
+# ---- favourites mode ---------------------------------------------------------
+
+def add_favourites(conn, *song_ids, source="list"):
+    conn.executemany(
+        "INSERT INTO favourites (song_id, source) VALUES (?, ?)",
+        [(sid, source) for sid in song_ids],
+    )
+    conn.commit()
+
+
+def tagged_ids(conn):
+    return {r[0] for r in conn.execute("SELECT DISTINCT song_id FROM song_tags")}
+
+
+def test_favourites_mode_tags_only_favourites_in_every_tier(store):
+    add_song(store, 10, lyrics="words ten")                    # favourite, tier 1
+    add_song(store, 11, artist_bio="Wrote slow tunes.")       # favourite, tier 2
+    add_song(store, 12)                                        # favourite, tier 3
+    add_song(store, 13, lyrics="not a favourite")              # tier 1, not a favourite
+    add_favourites(store, 10, 11, 12)
+    stats = run_batch(store, FakeClient(), favourites_only=True)
+    assert stats.processed == 3
+    assert tagged_ids(store) == {10, 11, 12}
+    tiers = dict(store.execute("SELECT song_id, MIN(tier) FROM song_tags GROUP BY song_id"))
+    assert tiers == {10: 1, 11: 2, 12: 3}
+
+
+def test_favourites_mode_orders_by_tier_then_id(store):
+    add_song(store, 20)                                        # tier 3
+    add_song(store, 21, lyrics="x")                            # tier 1
+    add_song(store, 22, artist_bio="Bio.")                     # tier 2
+    add_song(store, 23, lyrics="x")                            # tier 1
+    add_song(store, 24)                                        # tier 3
+    add_favourites(store, 24, 22, 20, 23, 21)
+    run_batch(store, FakeClient(), favourites_only=True)
+    order = [
+        r[0] for r in store.execute(
+            "SELECT song_id FROM song_tags GROUP BY song_id ORDER BY MIN(rowid)"
+        )
+    ]
+    assert order == [21, 23, 22, 20, 24]
+
+
+def test_favourites_mode_skips_already_tagged(store):
+    add_song(store, 10, lyrics="x")
+    add_song(store, 11, lyrics="x")
+    add_favourites(store, 10, 11)
+    tag_song(store, 10, FakeClient())
+    client = FakeClient()
+    stats = run_batch(store, client, favourites_only=True)
+    assert stats.skipped == 1
+    assert stats.processed == 1
+    assert len(client.prompts) == 1
+    assert tagged_ids(store) == {10, 11}
+
+
+def test_favourites_mode_respects_limit(store):
+    add_song(store, 10, lyrics="x")
+    add_song(store, 11, lyrics="x")
+    add_song(store, 12)
+    add_favourites(store, 10, 11, 12)
+    stats = run_batch(store, FakeClient(), limit=2, favourites_only=True)
+    assert stats.processed == 2
+    assert tagged_ids(store) == {10, 11}
+
+
+def test_favourites_mode_ignores_a_favourite_row_for_a_missing_song(store):
+    add_song(store, 10, lyrics="x")
+    add_favourites(store, 10, 999)
+    stats = run_batch(store, FakeClient(), favourites_only=True)
+    assert stats.processed == 1
+    assert tagged_ids(store) == {10}
+
+
+def test_default_mode_unchanged_for_non_favourites(store):
+    add_song(store, 10, lyrics="x", score=5.0)   # tier 1 favourite
+    add_song(store, 11, lyrics="x", score=9.0)   # tier 1 non-favourite, higher score
+    add_song(store, 12)                          # tier 3 favourite
+    add_favourites(store, 10, 12)
+    stats = run_batch(store, FakeClient())
+    assert stats.processed == 3                  # songs 11, 10 and the fixture's song 1
+    assert tagged_ids(store) == {1, 10, 11}      # the tier 3 favourite is still left alone
+    order = [
+        r[0] for r in store.execute(
+            "SELECT song_id FROM song_tags GROUP BY song_id ORDER BY MIN(rowid)"
+        )
+    ]
+    assert order[0] == 11
+
+
+def test_favourites_mode_stops_when_model_unavailable(store):
+    add_song(store, 10, lyrics="x")
+    add_song(store, 11, lyrics="x")
+    add_song(store, 12)
+    add_favourites(store, 10, 11, 12)
+    client = FakeClient(fail_on={2})
+    stats = run_batch(store, client, favourites_only=True)
+    assert stats.stopped_unavailable is True
+    assert stats.processed == 1
+    assert len(client.prompts) == 2
+    assert tagged_ids(store) == {10}
+    assert stats.last_error and "down" in stats.last_error
+
+
+def test_favourites_mode_stops_after_ten_unusable_replies(store):
+    for sid in range(10, 22):
+        add_song(store, sid)
+    add_favourites(store, *range(10, 22))
+    client = FakeClient(always_empty=True)
+    stats = run_batch(store, client, favourites_only=True)
+    assert stats.stopped_unusable is True
+    assert stats.unusable == 10
+    assert len(client.prompts) == 10
+
+
 # ---- CLI ---------------------------------------------------------------------
 
 @pytest.fixture
@@ -391,4 +506,51 @@ def test_tag_command_reports_unusable_count_and_returns_0(cli_env, monkeypatch, 
 def test_tag_command_exits_2_when_model_setting_missing(cli_env, monkeypatch, capsys, missing):
     monkeypatch.delenv(missing)
     assert main(["tag"]) == 2
+    assert missing in capsys.readouterr().err
+
+
+def test_tag_favourites_with_empty_table_makes_no_model_call(
+        cli_env, monkeypatch, capsys):
+    import jukebox.llm
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the model client must not be built")
+
+    monkeypatch.setattr(jukebox.llm, "GenerateClient", boom)
+    monkeypatch.delenv("JUKEBOX_GEN_HOST")
+    monkeypatch.delenv("JUKEBOX_GEN_MODEL")
+    assert main(["tag", "--favourites"]) == 0
+    assert 'no favourites imported; run "favourites import" first' in capsys.readouterr().out
+
+
+def test_tag_favourites_tags_favourites_and_reports_counts(cli_env, monkeypatch, capsys):
+    import jukebox.llm
+
+    add_song(cli_env, 10)  # tier 3
+    add_favourites(cli_env, 10)
+    monkeypatch.setattr(jukebox.llm, "GenerateClient", lambda host, model, **kw: FakeClient())
+    assert main(["tag", "--favourites"]) == 0
+    assert "processed 1" in capsys.readouterr().out
+    assert tagged_ids(cli_env) == {10}
+
+
+def test_tag_favourites_exits_3_when_model_unavailable(cli_env, monkeypatch, capsys):
+    import jukebox.llm
+
+    add_song(cli_env, 10)
+    add_favourites(cli_env, 10)
+    monkeypatch.setattr(
+        jukebox.llm, "GenerateClient", lambda host, model, **kw: FakeClient(always_fail=True)
+    )
+    assert main(["tag", "--favourites"]) == 3
+    assert "model server unavailable" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("missing", ["JUKEBOX_GEN_HOST", "JUKEBOX_GEN_MODEL"])
+def test_tag_favourites_exits_2_when_model_setting_missing_and_table_not_empty(
+        cli_env, monkeypatch, capsys, missing):
+    add_song(cli_env, 10)
+    add_favourites(cli_env, 10)
+    monkeypatch.delenv(missing)
+    assert main(["tag", "--favourites"]) == 2
     assert missing in capsys.readouterr().err

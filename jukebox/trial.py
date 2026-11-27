@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from jukebox.favourites import favourite_song_ids
 from jukebox.llm import GenerateClient, ModelUnavailable, UnusableReply
 from jukebox.tagger import build_prompt, load_song, lyrics_text, parse_tags, tier_for
 
@@ -186,3 +187,41 @@ def pick_random_songs(conn: sqlite3.Connection, count: int, seed: int,
         if r[0] not in skip and tier_for(load_song(conn, r[0])) == 1
     ]
     return sorted(random.Random(seed).sample(candidates, min(count, len(candidates))))
+
+
+def _album_key(song: dict) -> tuple:
+    """What counts as one album: its folder, else (album artist or artist, album), else the song."""
+    folder = (song.get("album_folder") or "").strip()
+    if folder:
+        return (0, folder)
+    album = (song.get("album") or "").strip()
+    if album:
+        artist = (song.get("album_artist") or song.get("artist") or "").strip()
+        return (1, artist, album)
+    return (2, song["song_id"])
+
+
+def pick_favourite_songs(conn: sqlite3.Connection, count: int, seed: int,
+                         exclude: list[int]) -> list[int]:
+    """Up to `count` favourite songs with usable lyrics (tier 1), at most one per album.
+
+    The song kept for an album is its lowest id, so the same seed gives the same picks. Only
+    reads: the trial's connection is read-only.
+    """
+    if count <= 0:
+        return []
+    skip = set(exclude)
+    groups: dict[tuple, int] = {}
+    for song_id in favourite_song_ids(conn):  # ascending, so the first seen is the lowest
+        if song_id in skip:
+            continue
+        try:
+            song = load_song(conn, song_id)
+        except KeyError:  # a favourite whose song has since gone
+            continue
+        if tier_for(song) != 1:
+            continue
+        groups.setdefault(_album_key(song), song_id)
+    keys = sorted(groups)
+    chosen = random.Random(seed).sample(keys, min(count, len(keys)))
+    return sorted(groups[k] for k in chosen)

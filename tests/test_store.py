@@ -119,3 +119,12 @@ def test_listen_log_index_exists_and_reopening_is_idempotent(tmp_path):
     assert len(rows) == 1
     assert rows[0][0] == "listen_log"
     assert "(event, song_id)" in rows[0][1]
+
+
+def test_open_store_creates_favourites_table(tmp_path):
+    conn = open_store(tmp_path / "m.db")
+    assert "favourites" in table_names(conn)
+    cols = {r[1]: r for r in conn.execute("PRAGMA table_info(favourites)")}
+    assert set(cols) == {"song_id", "source"}
+    assert cols["song_id"][5] == 1 and cols["source"][5] == 2  # composite primary key
+    conn.close()

@@ -41,6 +41,12 @@ CREATE TABLE IF NOT EXISTS album_reviews (
     album_folder TEXT PRIMARY KEY,
     review       TEXT
 );
+
+CREATE TABLE IF NOT EXISTS favourites (
+    song_id INTEGER NOT NULL,
+    source  TEXT NOT NULL,
+    PRIMARY KEY (song_id, source)
+);
 """
 
 

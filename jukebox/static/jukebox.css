@@ -25,6 +25,10 @@ ul { list-style: none; margin: 0; padding: 0; }
 #results li { margin: 0 0 .25rem; }
 #results button { width: 100%; text-align: left; color: var(--fg); border-color: var(--line); }
 #results button small { display: block; color: var(--muted); }
+#results button .heart { color: var(--accent); }
+#results button:hover .heart { color: inherit; }
+#more-button { width: 100%; margin-top: .5rem; }
+#more-button:disabled, #favourites-button:disabled { opacity: .6; cursor: progress; }
 #song-by, #note, #search-status { color: var(--muted); margin: .25rem 0; }
 #error { color: #b3261e; margin: .25rem 0; }
 audio { width: 100%; margin: .75rem 0 .5rem; }

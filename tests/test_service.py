@@ -18,6 +18,7 @@ from jukebox.service import (
     TAGS_APPROXIMATE_NOTE,
     PickResult,
     UnknownSong,
+    list_favourites,
     pick_song,
     record_event,
     search_songs,
@@ -153,7 +154,8 @@ def test_record_event_is_committed(store, tmp_path):
 def test_search_songs_matches_artist_case_insensitively(store):
     found = search_songs(store, "hOLLOW")
     assert {r["song_id"] for r in found} == {2, 4}
-    assert set(found[0]) == {"song_id", "title", "artist", "album", "release_year", "has_lyrics"}
+    assert set(found[0]) == {"song_id", "title", "artist", "album", "release_year", "has_lyrics",
+                             "favourite"}
 
 
 def test_search_songs_matches_title_and_album(store):
@@ -291,6 +293,156 @@ def test_search_has_lyrics_only_for_real_lines(store):
     flags = {r["song_id"]: r["has_lyrics"] for r in search_songs(store, "e", limit=100)}
     assert flags == {1: True, 2: False, 3: False, 4: False, 5: True}
     assert all(isinstance(v, bool) for v in flags.values())
+
+
+# ---- favourites ------------------------------------------------------------
+
+SONG_KEYS = {"song_id", "title", "artist", "album", "release_year", "has_lyrics", "favourite"}
+
+
+def add_favourites(store, *pairs):
+    store.executemany("INSERT INTO favourites (song_id, source) VALUES (?, ?)", pairs)
+    store.commit()
+
+
+def add_album_songs(store):
+    """Songs 20 to 24: one artist, two albums, a track order that differs from title order."""
+    store.executemany(
+        "INSERT INTO songs (song_id, title, artist, album, track_position, lyrics) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (20, "zebra walk", "Fern Quay", "Beta", 1, "a line"),
+            (21, "Apple Row", "Fern Quay", "Beta", 2, None),
+            (22, "Mid Tide", "fern quay", "alpha", 5, None),
+            (23, "Early Bird", "Fern Quay", "alpha", 3, None),
+            (24, "Tie One", "Fern Quay", "alpha", 3, None),
+        ],
+    )
+    store.commit()
+
+
+def test_search_flags_favourites_and_orders_them_after_starred(store):
+    add_favourites(store, (2, "list"), (2, "folder"), (5, "list"))  # song 2 is in two sources
+    found = search_songs(store, "e")
+    assert [r["song_id"] for r in found].count(2) == 1  # not duplicated by the join
+    assert {r["song_id"]: r["favourite"] for r in found} == {
+        1: False, 2: True, 3: False, 4: False, 5: True}
+    assert all(isinstance(r["favourite"], bool) for r in found)
+    assert all(set(r) == SONG_KEYS for r in found)
+    # no star: favourites first (artist order inside), then the rest
+    assert [r["song_id"] for r in found] == [2, 5, 4, 1, 3]
+    record_event(store, 3, "star")  # a star outranks a favourite
+    assert [r["song_id"] for r in search_songs(store, "e")][:3] == [3, 2, 5]
+
+
+def test_search_with_favourites_still_runs_two_statements(store):
+    add_many(store, 50)
+    add_favourites(store, (110, "a"), (110, "b"), (111, "a"))
+    found, selects = traced_search(store, "Many", 100)
+    assert len(found) == 50
+    assert len(selects) == 2
+    assert [r["song_id"] for r in found][:2] == [110, 111]
+
+
+def test_list_favourites_orders_and_pages(store):
+    add_album_songs(store)
+    add_favourites(store, *[(i, "list") for i in (20, 21, 22, 23, 24)], (21, "folder"))
+    out = list_favourites(store)
+    # artist NOCASE (all equal), album NOCASE alpha < Beta, track_position, title, song_id
+    assert [s["song_id"] for s in out["songs"]] == [23, 24, 22, 20, 21]
+    assert out["total"] == 5
+    assert all(set(s) == SONG_KEYS and s["favourite"] is True for s in out["songs"])
+    assert out["songs"][3]["has_lyrics"] is True
+    assert out["songs"][0]["has_lyrics"] is False
+    first = list_favourites(store, limit=2)
+    second = list_favourites(store, limit=2, offset=2)
+    third = list_favourites(store, limit=2, offset=4)
+    assert [s["song_id"] for s in first["songs"] + second["songs"] + third["songs"]] == [
+        23, 24, 22, 20, 21]
+    assert first["total"] == second["total"] == third["total"] == 5
+    assert list_favourites(store, offset=99)["songs"] == []
+    assert list_favourites(store, offset=99)["total"] == 5
+
+
+def test_list_favourites_ties_break_on_song_id(store):
+    store.executemany(
+        "INSERT INTO songs (song_id, title, artist, album, track_position) "
+        "VALUES (?, 'Same', 'Same', 'Same', 1)", [(31,), (30,), (32,)])
+    store.commit()
+    add_favourites(store, (31, "a"), (30, "a"), (32, "a"))
+    assert [s["song_id"] for s in list_favourites(store)["songs"]] == [30, 31, 32]
+
+
+def test_list_favourites_total_counts_all_matches(store):
+    add_many(store, 60)
+    add_favourites(store, *[(100 + i, "a") for i in range(60)], *[(100 + i, "b") for i in range(10)])
+    out = list_favourites(store, q="Many", limit=10)
+    assert len(out["songs"]) == 10
+    assert out["total"] == 60  # a song in two sources counts once
+    assert list_favourites(store, q="Song 05")["total"] == 10
+    assert list_favourites(store, q="zzzz")["total"] == 0
+
+
+def test_list_favourites_q_is_literal(store):
+    store.executemany(
+        "INSERT INTO songs (song_id, title, artist) VALUES (?, ?, 'A')",
+        [(10, "50% Off"), (11, "500 Miles"), (12, "a_b"), (13, "axb")])
+    store.commit()
+    add_favourites(store, *[(i, "x") for i in (10, 11, 12, 13)])
+    ids = lambda q: [s["song_id"] for s in list_favourites(store, q=q)["songs"]]
+    assert ids("%") == [10]
+    assert ids("_") == [12]
+    assert list_favourites(store, q="%")["total"] == 1
+
+
+def test_list_favourites_skips_songs_that_are_not_favourites(store):
+    add_favourites(store, (1, "a"))
+    assert [s["song_id"] for s in list_favourites(store)["songs"]] == [1]
+
+
+def test_list_favourites_empty_table(store):
+    assert list_favourites(store) == {"songs": [], "total": 0}
+    assert list_favourites(store, q="harbour") == {"songs": [], "total": 0}
+
+
+def test_list_favourites_limit_is_clamped(store):
+    add_many(store, 210)
+    add_favourites(store, *[(100 + i, "a") for i in range(210)])
+    assert len(list_favourites(store, limit=10_000)["songs"]) == 200
+    assert len(list_favourites(store, limit=0)["songs"]) == 1
+    assert len(list_favourites(store, limit=-3)["songs"]) == 1
+    assert len(list_favourites(store)["songs"]) == 50
+
+
+def test_list_favourites_rejects_bad_limit_and_offset(store):
+    for bad in ("5", 2.5, None, True):
+        with pytest.raises(ValueError):
+            list_favourites(store, limit=bad)
+        with pytest.raises(ValueError):
+            list_favourites(store, offset=bad)
+    with pytest.raises(ValueError):
+        list_favourites(store, offset=-1)
+
+
+def test_list_favourites_huge_offset_does_not_crash(store):
+    add_favourites(store, (1, "a"))
+    assert list_favourites(store, offset=10 ** 30) == {"songs": [], "total": 1}
+    assert list_favourites(store, offset=2 ** 63 - 1)["songs"] == []
+
+
+def test_list_favourites_fetches_lyrics_only_for_the_page(store):
+    add_many(store, 50)
+    add_favourites(store, *[(100 + i, "a") for i in range(50)])
+    statements = []
+    store.set_trace_callback(statements.append)
+    try:
+        out = list_favourites(store, limit=5)
+    finally:
+        store.set_trace_callback(None)
+    selects = [t for t in statements if t.lstrip().upper().startswith("SELECT")]
+    assert len(out["songs"]) == 5
+    assert not any("lyrics" in t.lower() for t in selects[:-1])
+    assert "lyrics" in selects[-1].lower()
 
 
 # ---- pick_song -------------------------------------------------------------

@@ -19,6 +19,8 @@ from jukebox.tagger import ensure_tags, load_song, lyrics_text
 
 EVENTS = ("play", "star", "skip", "thumb_up", "thumb_down")
 MIN_LIMIT, MAX_LIMIT = 1, 100
+MAX_FAVOURITES_LIMIT = 200
+MAX_OFFSET = 2 ** 63 - 1  # SQLite integers are signed 64-bit
 
 # Fixed wording: no URL, host or driver text ever reaches a page through a note.
 EMBED_DOWN_NOTE = "The embedding service is unavailable, so no photos could be matched."
@@ -64,31 +66,12 @@ def _like_pattern(text: str) -> str:
     return f"%{escaped}%"
 
 
-def search_songs(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
-    """Songs whose title, artist or album contains `q` (case-insensitive, literal).
+def _song_dicts(conn: sqlite3.Connection, rows: list) -> list[dict]:
+    """Song dicts for rows of (song_id, title, artist, album, release_year, favourite).
 
-    Starred songs come first, most recently starred first, then artist and title.
+    Shared by search_songs and list_favourites, so both give the page the same shape.
+    Lyrics are read only for these rows (the page), never for every match.
     """
-    if isinstance(limit, bool) or not isinstance(limit, int):
-        raise ValueError("limit must be an integer")
-    limit = max(MIN_LIMIT, min(MAX_LIMIT, limit))
-    q = q.strip()
-    if not q:
-        return []
-    # No lyrics here: only the (at most `limit`) songs returned need them. The
-    # starred lookup is a derived table, computed once, not a subquery per row.
-    rows = conn.execute(
-        "SELECT s.song_id, s.title, s.artist, s.album, s.release_year "
-        "FROM songs s "
-        "LEFT JOIN (SELECT song_id, MAX(id) AS last_star FROM listen_log "
-        "           WHERE event = 'star' GROUP BY song_id) st ON st.song_id = s.song_id "
-        "WHERE s.title LIKE :pat ESCAPE '\\' OR s.artist LIKE :pat ESCAPE '\\' "
-        "   OR s.album LIKE :pat ESCAPE '\\' "
-        "ORDER BY st.last_star IS NULL, st.last_star DESC, "
-        "         s.artist COLLATE NOCASE, s.title COLLATE NOCASE, s.song_id "
-        "LIMIT :lim",
-        {"pat": _like_pattern(q), "lim": limit},
-    ).fetchall()
     if not rows:
         return []
     marks = ", ".join("?" * len(rows))
@@ -101,9 +84,78 @@ def search_songs(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict
             "song_id": song_id, "title": title, "artist": artist, "album": album,
             "release_year": year,
             "has_lyrics": bool(lyrics_text({"lyrics": lyrics[song_id]})),
+            "favourite": bool(favourite),
         }
-        for song_id, title, artist, album, year in rows
+        for song_id, title, artist, album, year, favourite in rows
     ]
+
+
+def search_songs(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
+    """Songs whose title, artist or album contains `q` (case-insensitive, literal).
+
+    Starred songs come first, most recently starred first, then favourites, then
+    artist and title.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("limit must be an integer")
+    limit = max(MIN_LIMIT, min(MAX_LIMIT, limit))
+    q = q.strip()
+    if not q:
+        return []
+    # No lyrics here: only the (at most `limit`) songs returned need them. The star
+    # and favourite lookups are derived tables, computed once, not a subquery per
+    # row; the favourite one is DISTINCT so a song in two sources is one row.
+    rows = conn.execute(
+        "SELECT s.song_id, s.title, s.artist, s.album, s.release_year, "
+        "       fv.song_id IS NOT NULL "
+        "FROM songs s "
+        "LEFT JOIN (SELECT song_id, MAX(id) AS last_star FROM listen_log "
+        "           WHERE event = 'star' GROUP BY song_id) st ON st.song_id = s.song_id "
+        "LEFT JOIN (SELECT DISTINCT song_id FROM favourites) fv ON fv.song_id = s.song_id "
+        "WHERE s.title LIKE :pat ESCAPE '\\' OR s.artist LIKE :pat ESCAPE '\\' "
+        "   OR s.album LIKE :pat ESCAPE '\\' "
+        "ORDER BY st.last_star IS NULL, st.last_star DESC, fv.song_id IS NULL, "
+        "         s.artist COLLATE NOCASE, s.title COLLATE NOCASE, s.song_id "
+        "LIMIT :lim",
+        {"pat": _like_pattern(q), "lim": limit},
+    ).fetchall()
+    return _song_dicts(conn, rows)
+
+
+def list_favourites(conn: sqlite3.Connection, *, q: str = "", limit: int = 50,
+                    offset: int = 0) -> dict:
+    """One page of favourite songs, `{"songs": [...], "total": n}`.
+
+    `q` (optional) keeps songs whose title, artist or album contains it, literally.
+    Order: artist, album, track position, title, then song_id, so pages are stable.
+    `total` counts every matching favourite song (a song in two sources counts once).
+    `limit` is clamped to 1..200. `offset` must be a non-negative int; a value past
+    SQLite's integer range is capped, so it gives an empty page, not an error.
+    """
+    for value in (limit, offset):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("limit and offset must be integers")
+    if offset < 0:
+        raise ValueError("offset must not be negative")
+    limit = max(MIN_LIMIT, min(MAX_FAVOURITES_LIMIT, limit))
+    offset = min(offset, MAX_OFFSET)
+    q = q.strip()
+    where, params = "", {}
+    if q:
+        where = ("WHERE s.title LIKE :pat ESCAPE '\\' OR s.artist LIKE :pat ESCAPE '\\' "
+                 "   OR s.album LIKE :pat ESCAPE '\\' ")
+        params["pat"] = _like_pattern(q)
+    source = ("FROM songs s JOIN (SELECT DISTINCT song_id FROM favourites) fv "
+              "ON fv.song_id = s.song_id ")
+    total = conn.execute("SELECT COUNT(*) " + source + where, params).fetchone()[0]
+    rows = conn.execute(
+        "SELECT s.song_id, s.title, s.artist, s.album, s.release_year, 1 " + source + where +
+        "ORDER BY s.artist COLLATE NOCASE, s.album COLLATE NOCASE, s.track_position, "
+        "         s.title COLLATE NOCASE, s.song_id "
+        "LIMIT :lim OFFSET :off",
+        {**params, "lim": limit, "off": offset},
+    ).fetchall()
+    return {"songs": _song_dicts(conn, rows), "total": total}
 
 
 def _stored_vector(conn: sqlite3.Connection, song_id: int, model: str) -> list[float] | None:

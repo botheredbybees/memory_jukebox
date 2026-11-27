@@ -18,10 +18,12 @@ import music_ingest
 from jukebox.llm import EmbedClient, GenerateClient
 from jukebox.match import Weights
 from jukebox.photos import PhotoSource
-from jukebox.service import UnknownSong, pick_song, record_event, search_songs
+from jukebox.service import (UnknownSong, list_favourites, pick_song, record_event,
+                             search_songs)
 from jukebox.store import open_store
 
 DEFAULT_LIMIT = 20
+FAVOURITES_LIMIT = 50
 MAX_ID = 2 ** 63 - 1  # SQLite integers are signed 64-bit
 MAX_PHOTO_ID_LEN = 200
 AUDIO_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4"}  # the rest come from mimetypes
@@ -72,7 +74,7 @@ def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb:
         raise FileNotFoundError("jukebox database not found")
     bp = Blueprint("jukebox", __name__, template_folder="templates",
                    static_folder="static", static_url_path="/jukebox-static")
-    api_views = {"songs", "pick", "audio", "log"}
+    api_views = {"songs", "favourites", "pick", "audio", "log"}
 
     @contextmanager
     def db():
@@ -114,6 +116,21 @@ def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb:
             return _error("limit must be an integer", 400)
         with db() as conn:
             return jsonify({"songs": search_songs(conn, request.args.get("q", ""), limit)})
+
+    @bp.get("/api/favourites")
+    def favourites():
+        numbers = {}
+        for name, default in (("limit", FAVOURITES_LIMIT), ("offset", 0)):
+            raw = request.args.get(name)
+            if raw is None:
+                numbers[name] = default
+            elif raw.isascii() and raw.isdigit():  # not int(): that takes " 5", "+5", "1_0"
+                digits = raw.lstrip("0")  # a very long run of digits is capped, not parsed
+                numbers[name] = int(digits or "0") if len(digits) < 19 else MAX_ID
+            else:
+                return _error(f"{name} must be a non-negative integer", 400)
+        with db() as conn:
+            return jsonify(list_favourites(conn, q=request.args.get("q", ""), **numbers))
 
     @bp.post("/api/pick")
     def pick():

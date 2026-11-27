@@ -13,6 +13,7 @@ from jukebox.trial import (
     Cell,
     TrialResult,
     label_order,
+    pick_favourite_songs,
     pick_random_songs,
     run_trial,
     write_blind_report,
@@ -331,6 +332,57 @@ def test_pick_random_skips_lyrics_that_clean_to_nothing(store):
     assert pick_random_songs(store, 3, seed=0, exclude=[]) == []
 
 
+# ---- favourites selection -----------------------------------------------------
+
+def add_album_songs(conn, rows):
+    """rows: (song_id, album_folder, album, artist, album_artist, lyrics); all invented."""
+    conn.executemany(
+        "INSERT INTO songs (song_id, title, artist, album_artist, album, album_folder, lyrics) "
+        "VALUES (?,?,?,?,?,?,?)",
+        [(sid, f"Invented Title {sid}", artist, album_artist, album, folder, lyrics)
+         for sid, folder, album, artist, album_artist, lyrics in rows],
+    )
+    conn.commit()
+
+
+def favourite(conn, *song_ids):
+    conn.executemany("INSERT INTO favourites (song_id, source) VALUES (?, 'zz-list')",
+                     [(i,) for i in song_ids])
+    conn.commit()
+
+
+def test_pick_favourite_songs_one_per_album_tier1_only_seeded(store):
+    text = "words one\nwords two"
+    add_album_songs(store, [
+        (20, "fa/one", "Alpha", "Zed Band", None, text),
+        (21, "fa/one", "Alpha", "Zed Band", None, text),    # same album folder as 20
+        (22, "fa/one", "Alpha", "Zed Band", None, text),
+        (30, None, "Beta", "Yarn Duo", "Yarn Duo", text),   # no folder: grouped by artist + album
+        (31, None, "Beta", "Yarn Duo", None, text),         # artist matches album_artist
+        (40, None, None, "Xylo Trio", None, text),          # no album: its own group
+        (41, None, None, "Xylo Trio", None, text),          # no album: its own group
+        (50, "fa/two", "Gamma", "Wren Group", None, None),  # no lyrics: never a candidate
+    ])
+    favourite(store, 1, 20, 21, 22, 30, 31, 40, 41, 50, 2)  # 2 has only a biography
+    allpicks = pick_favourite_songs(store, 99, seed=3, exclude=[])
+    # one each from: song 1's album, Alpha, Beta, and the two album-less songs
+    assert allpicks == [1, 20, 30, 40, 41]
+    first = pick_favourite_songs(store, 3, seed=1, exclude=[])
+    assert first == pick_favourite_songs(store, 3, seed=1, exclude=[])
+    assert len(first) == 3 and first == sorted(first) and set(first) <= set(allpicks)
+    assert any(pick_favourite_songs(store, 3, seed=s, exclude=[]) != first for s in range(2, 12))
+
+
+def test_pick_favourite_songs_skips_excluded_and_handles_empty_table(store):
+    assert pick_favourite_songs(store, 5, seed=0, exclude=[]) == []  # no favourites at all
+    add_songs(store, 3)
+    favourite(store, 1, 10, 11, 12)
+    assert pick_favourite_songs(store, 10, seed=0, exclude=[10]) == [1, 11, 12]
+    assert pick_favourite_songs(store, 0, seed=0, exclude=[]) == []
+    assert pick_favourite_songs(store, -2, seed=0, exclude=[]) == []
+    assert pick_favourite_songs(store, 10, seed=0, exclude=[1, 10, 11, 12]) == []
+
+
 # ---- command line -------------------------------------------------------------
 
 @pytest.fixture
@@ -430,9 +482,56 @@ def test_cli_needs_two_valid_models(cli, capsys, models):
     assert "jukebox:" in capsys.readouterr().err
 
 
-def test_cli_needs_ids_or_random(cli, capsys):
+def test_trial_requires_some_song_source(cli, capsys):
     assert main(["trial", "--models", MODELS_ARG]) == 2
-    assert "--ids" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "--ids" in err and "--random" in err and "--favourites" in err
+
+
+def test_trial_favourites_flag_counts_as_songs_to_try(cli, store, capsys, tmp_path):
+    add_songs(store, 4)
+    favourite(store, 1, 10, 11)
+    assert main(["trial", "--models", MODELS_ARG, "--favourites", "5"]) == 0
+    out = capsys.readouterr().out
+    assert "picked 3 favourite songs with lyrics (asked for 5)" in out
+    data = json.loads((tmp_path / "trial-output" / "trial-key.json").read_text())
+    assert sorted(map(int, data["songs"])) == [1, 10, 11]
+
+
+def test_trial_favourites_come_after_ids_and_before_random(cli, store, capsys, tmp_path):
+    add_songs(store, 4)
+    favourite(store, 1, 10, 11)
+    assert main(["trial", "--models", MODELS_ARG, "--ids", "10", "--favourites", "5",
+                 "--random", "20"]) == 0
+    data = json.loads((tmp_path / "trial-output" / "trial-key.json").read_text())
+    order = list(map(int, data["songs"]))
+    assert order[:3] == [10, 1, 11]  # ids, then favourites not already chosen
+    assert len(order) == len(set(order)) == 3 + 2  # random fills 12, 13 only (all else taken)
+
+
+def test_trial_favourites_zero_with_no_ids_has_nothing_to_try(cli):
+    assert main(["trial", "--models", MODELS_ARG, "--favourites", "0"]) == 2
+
+
+NO_FAVOURITES = 'no favourites imported; run "favourites import" first'
+
+
+def test_trial_favourites_with_an_empty_table_says_so_and_exits_2(cli, capsys):
+    assert main(["trial", "--models", MODELS_ARG, "--favourites", "3"]) == 2
+    captured = capsys.readouterr()
+    assert NO_FAVOURITES in captured.err
+    assert "none of the songs has lyrics" not in captured.err
+    assert "picked 0" not in captured.out
+
+
+def test_trial_favourites_with_an_empty_table_still_runs_on_other_songs(cli, capsys):
+    assert main(["trial", "--models", MODELS_ARG, "--ids", "1", "--favourites", "3"]) == 0
+    assert NO_FAVOURITES in capsys.readouterr().out
+
+
+def test_trial_negative_favourites_exit_2(cli, capsys):
+    assert main(["trial", "--models", MODELS_ARG, "--ids", "1", "--favourites", "-1"]) == 2
+    assert "--favourites" in capsys.readouterr().err
 
 
 def test_cli_random_zero_with_no_ids_has_nothing_to_try(cli):

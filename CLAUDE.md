@@ -89,20 +89,37 @@ All three enrichment phases write to `song_themes` with different `source` value
 
 ## Jukebox package
 
-Commands (`python -m jukebox <command>`). Every command needs `JUKEBOX_DB`. Exit code 2 means a bad config or database; 3 means it stopped because the model server was unavailable or gave 10 unusable replies in a row (what was done is kept; run it again to resume).
+Commands (`python -m jukebox <command>`). Every command needs `JUKEBOX_DB`, except `favourites scan`. Exit code 2 means a bad config or database; 3 means it stopped because the model server was unavailable or gave 10 unusable replies in a row (what was done is kept; run it again to resume).
 
 | Command | Purpose | Also needs |
 |---|---|---|
 | `albums` | load album review text from `album.nfo` files | none |
-| `tag [--limit N]` | tag songs that have lyrics | `JUKEBOX_GEN_HOST`, `JUKEBOX_GEN_MODEL` |
+| `tag [--limit N] [--favourites]` | tag songs that have lyrics; with `--favourites`, tag only the imported favourites, in every tier | `JUKEBOX_GEN_HOST`, `JUKEBOX_GEN_MODEL` |
 | `embed [--limit N]` | embed tagged songs that have no vector | `JUKEBOX_EMBED_HOST` (`JUKEBOX_EMBED_MODEL` is optional) |
 | `embed --reset --yes` | only delete every stored song vector, after changing the embed model (without `--yes` it deletes nothing and exits 2); then run `embed` again | none |
 | `inspect-photos` | list the vector columns and indexes of the photo database (read-only) | `JUKEBOX_PG_DSN` |
-| `trial --models HOST=MODEL,HOST=MODEL ...` | blind comparison of generate models on the tagging prompt | none (hosts are in `--models`) |
+| `trial --models HOST=MODEL,HOST=MODEL ...` | blind comparison of generate models on the tagging prompt; song sources are `--ids`, `--favourites N`, `--random N` (at least one) | none (hosts are in `--models`) |
+| `favourites scan DIR ...`, `favourites import FILE` | build and load the favourites list (see "Favourites" below) | `JUKEBOX_DB` for `import` only |
 
 Order: `albums`, `tag`, `embed`, then run the page inside the host app. A song not yet tagged is tagged and embedded on its first pick, so the batch commands are an optional head start.
 
 Environment variable names (set them in the environment; no values belong in this repo): `JUKEBOX_DB`, `JUKEBOX_MUSIC_ROOT`, `JUKEBOX_GEN_HOST`, `JUKEBOX_GEN_MODEL`, `JUKEBOX_EMBED_HOST`, `JUKEBOX_EMBED_MODEL`, `JUKEBOX_PG_DSN`. The host app, which serves the page, uses all of them.
+
+### Favourites
+
+The owner's favourite songs are kept in the `favourites` table (`song_id`, `source`) and are used three ways: the page's favourites view and hearts, `tag --favourites` (tags only them, in every tier), and `trial --favourites N`.
+
+- `favourites scan DIR --layout albums|artist-album --source NAME` prints list lines from folder names only (needs no database; files are not read). `albums`: each folder is an album. `artist-album`: each folder is an artist holding album folders.
+- `favourites import FILE [--dry-run]` matches the list to songs and replaces the rows of every source named in the file. `--dry-run` prints the report and writes nothing.
+- `tag --favourites` tags only the favourites (lyrics first, then notes, then bare title and artist); plain `tag` is still needed for the rest. Run `albums` before `tag --favourites`, otherwise tier 2 songs get bare tier 3 tags and are skipped as already tagged from then on. `trial --favourites N` adds up to N favourites that have lyrics, at most one per album, after any `--ids` and before any `--random` picks, never repeating a song (same `--seed` for both).
+
+List file format: UTF-8, one entry per line, three tab-separated columns: `source`, `artist`, `album`. A blank artist means any artist; a blank album means every song by the artist (both blank is an error). Lines starting with `#` and blank lines are ignored.
+
+Matching: names are normalised (case, accents, punctuation, quotes, disc markers, a leading "the"), an album matches exactly first and then by close title, and a given artist must agree with the song's artist or album artist or the entry is rejected. Placeholder artists ("Various Artists") and albums ("Unknown Album") count as blank, and the report lists every entry that did not match. An artist agrees by equal name, by a whole-word run ("Pine" agrees with "Pine Orchard") or, for names of six or more characters, by close spelling. Matches that are only approximate (a close album title or a loose artist), and album-only matches that span several artists, get an `approximate:` line. "Unknown Artist" and "Unknown" are placeholders too. Each source also gets a line saying how many songs it now holds (was N).
+
+A source whose entries matched no songs at all gets a warning on stderr and its rows are cleared (with `--dry-run`, "would be cleared"). Re-importing a source replaces its rows, so a bad list file can empty a source: run `--dry-run` first.
+
+The list file is personal taste data. Keep it with the data (next to the database), outside this repo, and never commit it. No real names, artists or album titles belong in this repo's tests or docs; use invented ones.
 
 Registering the page in a Flask host:
 

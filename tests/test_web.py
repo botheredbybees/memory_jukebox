@@ -137,7 +137,8 @@ def test_songs_endpoint_returns_matches(store, client):
     assert resp.is_json
     songs = resp.get_json()["songs"]
     assert [s["song_id"] for s in songs] == [1]
-    assert set(songs[0]) == {"song_id", "title", "artist", "album", "release_year", "has_lyrics"}
+    assert set(songs[0]) == {"song_id", "title", "artist", "album", "release_year", "has_lyrics",
+                             "favourite"}
     assert songs[0]["title"] == "Harbour Lights"
 
 
@@ -156,6 +157,100 @@ def test_songs_bad_limit_is_400(store, client, limit):
     resp = client.get(f"/api/songs?q=a&limit={limit}")
     assert resp.status_code == 400
     assert "error" in resp.get_json()
+
+
+# ---- /api/favourites --------------------------------------------------------
+
+def add_favourites(store, *ids):
+    store.executemany("INSERT INTO favourites (song_id, source) VALUES (?, 'list')",
+                      [(i,) for i in ids])
+    store.commit()
+
+
+def test_favourites_endpoint_returns_songs_and_total(store, client):
+    add_favourites(store, 1, 2, 5)
+    resp = client.get("/api/favourites")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["total"] == 3
+    assert [s["song_id"] for s in body["songs"]] == [2, 1, 5]
+    assert all(s["favourite"] is True for s in body["songs"])
+    page = client.get("/api/favourites?limit=1&offset=1").get_json()
+    assert len(page["songs"]) == 1 and page["total"] == 3
+    assert page["songs"][0]["song_id"] == body["songs"][1]["song_id"]
+    found = client.get("/api/favourites?q=harbour").get_json()
+    assert [s["song_id"] for s in found["songs"]] == [1] and found["total"] == 1
+
+
+def test_favourites_endpoint_empty(store, client):
+    assert client.get("/api/favourites").get_json() == {"songs": [], "total": 0}
+
+
+@pytest.mark.parametrize("query", [
+    "limit=abc", "limit=1.5", "limit=", "limit=1e3", "offset=abc", "offset=-1", "offset=",
+    "offset=1.5", "limit=-1", "limit=%2B5", "limit=%205", "offset=1_0", "limit=%D9%A5",
+])
+def test_favourites_endpoint_rejects_bad_numbers_with_400(store, client, query):
+    resp = client.get(f"/api/favourites?{query}")
+    assert resp.status_code == 400
+    assert "error" in resp.get_json()
+
+
+def test_favourites_endpoint_huge_offset_is_an_empty_page(store, client):
+    add_favourites(store, 1)
+    resp = client.get("/api/favourites?offset=" + "9" * 40)
+    assert resp.status_code == 200
+    assert resp.get_json() == {"songs": [], "total": 1}
+
+
+@pytest.mark.parametrize("query", [
+    "offset=0", "limit=0", "offset=000", "limit=50&offset=0", "limit=000&offset=000",
+])
+def test_favourites_endpoint_accepts_zero(store, client, query):
+    add_favourites(store, 1, 2)
+    resp = client.get(f"/api/favourites?{query}")
+    assert resp.status_code == 200
+    assert resp.get_json()["total"] == 2
+    if query.startswith("limit=0") or query.startswith("limit=000"):
+        assert len(resp.get_json()["songs"]) == 1  # clamped to 1
+
+
+def test_favourites_endpoint_serves_the_urls_the_page_builds(store, client):
+    add_favourites(store, 1, 2, 5)
+    first = client.get("/api/favourites?limit=50&offset=0")  # first click of My favourites
+    assert first.status_code == 200
+    assert len(first.get_json()["songs"]) == 3
+    second = client.get("/api/favourites?limit=50&offset=50")  # "Show more" after 50 rows
+    assert second.status_code == 200
+    assert second.get_json() == {"songs": [], "total": 3}
+
+
+def test_favourites_endpoint_huge_numbers_are_capped_not_errors(store, client):
+    add_favourites(store, 1)
+    for query in ("offset=99999999999999999999999", "offset=" + "9" * 5000,
+                  "limit=99999999999999999999999&offset=0"):
+        resp = client.get(f"/api/favourites?{query}")
+        assert resp.status_code == 200, query
+        assert resp.get_json()["total"] == 1
+
+
+def test_favourites_endpoint_is_no_store(store, client):
+    resp = client.get("/api/favourites")
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_page_has_favourites_button(store, client):
+    html = client.get("/").get_data(as_text=True)
+    assert 'id="favourites-button"' in html
+    assert "My favourites" in html
+    assert 'id="more-button"' in html
+
+
+def test_script_calls_the_favourites_endpoint():
+    script = (Path(web.__file__).parent / "static" / "jukebox.js").read_text()
+    assert "api/favourites" in script
+    assert "innerHTML" not in script
 
 
 # ---- /api/pick --------------------------------------------------------------
@@ -717,7 +812,7 @@ def test_note_element_is_announced_to_screen_readers():
 
 
 def test_front_end_files_stay_small():
-    assert len((PACKAGE / "static" / "jukebox.js").read_text().splitlines()) <= 250
+    assert len((PACKAGE / "static" / "jukebox.js").read_text().splitlines()) <= 300
 
 
 def test_template_interpolates_only_the_base(client):

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import music_ingest
+from jukebox.favourites import favourite_song_ids
 from jukebox.llm import GenerateClient, ModelUnavailable, UnusableReply
 from jukebox.store import SongTags, tags_for
 
@@ -148,22 +149,34 @@ def ensure_tags(conn: sqlite3.Connection, song_id: int, client: GenerateClient) 
 
 
 def run_batch(conn: sqlite3.Connection, client: GenerateClient, *,
-              limit: int | None = None) -> BatchStats:
+              limit: int | None = None, favourites_only: bool = False) -> BatchStats:
     """Tag tier 1 songs that have no tags yet, most significant first.
+
+    With favourites_only, tag the favourite songs instead, in every tier: lyrics
+    first, then notes, then bare title and artist, each tier in song_id order.
 
     A real outage (ModelUnavailable) stops the batch at once; a later run resumes.
     One unusable reply skips that song only; UNUSABLE_STREAK_LIMIT in a row stops
     the batch, which points at a wrongly configured model rather than a bad song.
     """
     stats = BatchStats()
-    lo, hi = PRIME_YEARS
-    song_ids = [
-        r[0] for r in conn.execute(
-            "SELECT song_id FROM songs ORDER BY significance_score DESC, "
-            "CASE WHEN release_year BETWEEN ? AND ? THEN 0 ELSE 1 END, song_id",
-            (lo, hi),
-        )
-    ]
+    if favourites_only:
+        known = {r[0] for r in conn.execute("SELECT song_id FROM songs")}
+        song_ids = [
+            sid for _, sid in sorted(
+                (tier_for(load_song(conn, sid)), sid)
+                for sid in favourite_song_ids(conn) if sid in known  # ignore orphaned rows
+            )
+        ]
+    else:
+        lo, hi = PRIME_YEARS
+        song_ids = [
+            r[0] for r in conn.execute(
+                "SELECT song_id FROM songs ORDER BY significance_score DESC, "
+                "CASE WHEN release_year BETWEEN ? AND ? THEN 0 ELSE 1 END, song_id",
+                (lo, hi),
+            )
+        ]
     streak = 0
     for song_id in song_ids:
         if limit is not None and stats.processed >= limit:
@@ -171,7 +184,7 @@ def run_batch(conn: sqlite3.Connection, client: GenerateClient, *,
         if conn.execute("SELECT 1 FROM song_tags WHERE song_id = ?", (song_id,)).fetchone():
             stats.skipped += 1
             continue
-        if tier_for(load_song(conn, song_id)) != 1:
+        if not favourites_only and tier_for(load_song(conn, song_id)) != 1:
             continue
         try:
             tag_song(conn, song_id, client)
