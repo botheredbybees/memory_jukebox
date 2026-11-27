@@ -2,6 +2,8 @@
 contacted, and every row, path and DSN here is invented."""
 
 import datetime as dt
+import sys
+import types
 
 import pytest
 
@@ -12,6 +14,7 @@ from jukebox.photos import (
     PhotoHit,
     PhotoSource,
     PhotoSourceUnavailable,
+    _connect,
 )
 
 FORBIDDEN_PREFIXES = ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER")
@@ -23,6 +26,7 @@ class FakeCursor:
     def __init__(self, conn):
         self.conn = conn
         self.closed = False
+        self.close_error = None
 
     def execute(self, sql, params=None):
         if self.conn.fail_on and self.conn.fail_on in sql:
@@ -34,6 +38,8 @@ class FakeCursor:
 
     def close(self):
         self.closed = True
+        if self.close_error:
+            raise self.close_error
 
 
 class FakeConnection:
@@ -44,14 +50,19 @@ class FakeConnection:
         self.autocommit = False
         self.closed = False
         self.cursors = []
+        self.cursor_close_error = None
+        self.close_error = None
 
     def cursor(self):
         cur = FakeCursor(self)
+        cur.close_error = self.cursor_close_error
         self.cursors.append(cur)
         return cur
 
     def close(self):
         self.closed = True
+        if self.close_error:
+            raise self.close_error
 
 
 def make_source(rows=(), fail_on=None):
@@ -266,3 +277,65 @@ def test_keyboard_interrupt_is_not_swallowed():
 
     with pytest.raises(KeyboardInterrupt):
         PgPhotoSource(DSN, connect=connect).nearest([0.5], 3)
+
+
+# ---- ordering under relaxed_order ----
+
+def test_rows_out_of_order_are_returned_best_first_with_stable_ties():
+    rows = [
+        (1, "a.jpg", None, "a", [], 0.60),
+        (2, "b.jpg", None, "b", [], 0.90),
+        (3, "c.jpg", None, "c", [], 0.60),  # ties with row 1, came later
+        (4, "d.jpg", None, "d", [], 0.95),
+        (5, "e.jpg", None, "e", [], 0.90),  # ties with row 2, came later
+    ]
+    src, _, _ = make_source(rows)
+    assert [h.photo_id for h in src.nearest([0.5], 5)] == ["4", "2", "5", "1", "3"]
+
+
+# ---- close errors ----
+
+def test_cursor_close_error_on_success_still_returns_hits():
+    src, conn, _ = make_source([ROW_A, ROW_B])
+    conn.cursor_close_error = OSError("cursor close failed")
+    assert [h.photo_id for h in src.nearest([0.5], 3)] == ["11", "7"]
+    assert conn.closed  # the connection close was still attempted
+
+
+def test_connection_close_error_on_success_still_returns_hits():
+    src, conn, _ = make_source([ROW_A, ROW_B])
+    conn.close_error = OSError("connection close failed")
+    assert [h.photo_id for h in src.nearest([0.5], 3)] == ["11", "7"]
+    assert conn.closed
+
+
+def test_close_error_does_not_mask_the_original_failure():
+    src, conn, _ = make_source([ROW_A], fail_on="SELECT")
+    conn.cursor_close_error = OSError("cursor close failed")
+    conn.close_error = OSError("connection close failed")
+    with pytest.raises(PhotoSourceUnavailable) as ei:
+        src.nearest([0.5], 3)
+    assert str(ei.value) == "photo database unavailable (RuntimeError)"
+    assert conn.closed and all(c.closed for c in conn.cursors)
+
+
+def test_both_closes_are_attempted_when_the_first_raises():
+    src, conn, _ = make_source([ROW_A])
+    conn.cursor_close_error = OSError("cursor close failed")
+    src.nearest([0.5], 3)
+    assert conn.cursors[0].closed and conn.closed
+
+
+# ---- connect timeout ----
+
+def test_connect_passes_a_timeout_and_keeps_dsn_first(monkeypatch):
+    seen = {}
+
+    def fake_connect(*args, **kwargs):
+        seen["args"], seen["kwargs"] = args, kwargs
+        return "conn"
+
+    monkeypatch.setitem(sys.modules, "psycopg2", types.SimpleNamespace(connect=fake_connect))
+    assert _connect(DSN) == "conn"
+    assert seen["args"] == (DSN,)
+    assert seen["kwargs"] == {"connect_timeout": 10}

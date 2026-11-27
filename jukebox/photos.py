@@ -48,7 +48,9 @@ ORDER BY c.relname, i.relname
 def _connect(dsn: str):
     import psycopg2  # imported here so the package works without the driver
 
-    return psycopg2.connect(dsn)
+    # The timeout stops an unreachable database from blocking a caller (for
+    # example a web request) until the operating system gives up.
+    return psycopg2.connect(dsn, connect_timeout=10)
 
 
 def inspect_photo_db(dsn: str, *, connect: Callable | None = None) -> dict:
@@ -143,6 +145,15 @@ HNSW_SETTINGS_SQL = (
 )
 
 
+def _close_quietly(resource) -> None:
+    """Close a cursor or connection. A failing close must not replace the real
+    error, or throw away rows already fetched; the resource is being discarded anyway."""
+    try:
+        resource.close()
+    except Exception:
+        pass
+
+
 def _vector_literal(vector: list[float]) -> str:
     return "[" + ",".join(repr(float(x)) for x in vector) + "]"
 
@@ -187,11 +198,15 @@ class PgPhotoSource:
                         cur.execute(sql)
                     cur.execute(NEAREST_SQL, (literal, literal, k))
                     rows = cur.fetchall()
-                    return [_to_hit(row) for row in rows]
+                    hits = [_to_hit(row) for row in rows]
+                    # relaxed_order lets the index return rows slightly out of
+                    # order, and the planner adds no re-sort, so sort here
+                    # (stable: ties keep database order).
+                    return sorted(hits, key=lambda h: h.similarity, reverse=True)
                 finally:
-                    cur.close()
+                    _close_quietly(cur)
             finally:
-                conn.close()
+                _close_quietly(conn)
         except Exception as exc:
             # Only the exception class name: driver messages can echo the DSN.
             # `from None` also keeps the original out of any logged traceback.
