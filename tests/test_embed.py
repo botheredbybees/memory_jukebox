@@ -375,3 +375,35 @@ def test_embed_command_exits_2_when_host_missing(cli_env, monkeypatch, capsys):
     monkeypatch.delenv("JUKEBOX_EMBED_HOST")
     assert main(["embed"]) == 2
     assert "JUKEBOX_EMBED_HOST" in capsys.readouterr().err
+
+
+def test_embed_reset_without_yes_deletes_nothing_and_exits_2(cli_env, monkeypatch, capsys):
+    tag(cli_env, 1)
+    embed_song(cli_env, 1, FakeEmbed())
+    seen = use_client(monkeypatch, FakeEmbed())
+    assert main(["embed", "--reset"]) == 2
+    captured = capsys.readouterr()
+    assert "--yes" in captured.err and "http" not in captured.err
+    assert captured.out == "" and len(captured.err.strip().splitlines()) == 1
+    assert vector_ids(cli_env) == {1}
+    assert seen == {}  # no client was even built
+
+
+def test_embed_reset_yes_deletes_every_vector_and_does_not_embed(cli_env, monkeypatch, capsys):
+    tag(cli_env, 1)
+    tag(cli_env, 2)
+    embed_song(cli_env, 1, FakeEmbed())
+    embed_song(cli_env, 2, FakeEmbed())
+    client = FakeEmbed()
+    use_client(monkeypatch, client)
+    assert main(["embed", "--reset", "--yes"]) == 0
+    assert "removed 2" in capsys.readouterr().out
+    assert vector_ids(cli_env) == set()
+    assert client.texts == []  # it only deletes; embedding is a separate run
+    assert cli_env.execute("SELECT COUNT(*) FROM song_tags").fetchone()[0] > 0  # tags stay
+
+
+def test_embed_reset_yes_needs_no_embed_host(cli_env, monkeypatch, capsys):
+    monkeypatch.delenv("JUKEBOX_EMBED_HOST")
+    assert main(["embed", "--reset", "--yes"]) == 0
+    assert "removed 0" in capsys.readouterr().out

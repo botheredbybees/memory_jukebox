@@ -18,7 +18,7 @@ import music_ingest
 from jukebox.llm import EmbedClient, GenerateClient
 from jukebox.match import Weights
 from jukebox.photos import PhotoSource
-from jukebox.service import pick_song, record_event, search_songs
+from jukebox.service import UnknownSong, pick_song, record_event, search_songs
 from jukebox.store import open_store
 
 DEFAULT_LIMIT = 20
@@ -62,7 +62,14 @@ def _audio_file(conn, music_root: Path, song_id: int) -> Path | None:
 def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb: EmbedClient,
                    source: PhotoSource, photo_url: Callable[[str], str],
                    weights: Weights = Weights()) -> Blueprint:
-    """Build the blueprint. `photo_url(rel_path)` is the host's link to a photo."""
+    """Build the blueprint. `photo_url(rel_path)` is the host's link to a photo.
+
+    Raises FileNotFoundError (fixed text, no path) if `db_path` is not an existing
+    file, so a mistyped path stops registration instead of creating an empty
+    database. A host should register inside a try/except that logs and skips it.
+    """
+    if not Path(db_path).is_file():
+        raise FileNotFoundError("jukebox database not found")
     bp = Blueprint("jukebox", __name__, template_folder="templates",
                    static_folder="static", static_url_path="/jukebox-static")
     api_views = {"songs", "pick", "audio", "log"}
@@ -117,19 +124,25 @@ def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb:
             try:
                 result = pick_song(conn, song_id, gen=gen, emb=emb, source=source,
                                    weights=weights)
-            except LookupError:
+            except UnknownSong:
                 return _error("unknown song", 404)
-        try:
-            matches = [{
-                "photo_url": photo_url(m.photo.rel_path),
+        matches = []
+        for m in result.matches:
+            try:
+                # No file name means no link: the page then shows the description alone.
+                url = photo_url(m.photo.rel_path) if m.photo.rel_path else None
+            except Exception:  # the host's callable: its failure must not leak
+                continue  # drop this photo only
+            matches.append({
+                "photo_url": url,
                 "photo_id": m.photo.photo_id,
                 "taken_at": m.photo.taken_at,
                 "description": m.photo.description,
                 "score": round(m.score, 4),
                 "reason": list(m.reason),
                 "confidence": m.confidence,
-            } for m in result.matches]
-        except Exception:  # the host's callable: its failure must not leak
+            })
+        if result.matches and not matches:  # every link failed
             return _error("photo link unavailable", 502)
         return jsonify({"song": result.song, "tier": result.tier, "note": result.note,
                         "matches": matches})

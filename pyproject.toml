@@ -7,7 +7,10 @@ name = "memory-jukebox"
 version = "0.1.0"
 description = "Pick a song, see matching photos"
 requires-python = ">=3.12"
-dependencies = ["requests", "flask"]
+dependencies = ["requests", "flask", "psycopg2-binary"]
+
+[project.optional-dependencies]
+test = ["pytest"]
 
 [tool.setuptools]
 packages = ["jukebox"]

@@ -108,10 +108,25 @@ def leaks(resp, *secrets):
 
 # ---- blueprint shape --------------------------------------------------------
 
-def test_blueprint_is_named_jukebox(tmp_path, music_root):
-    bp = web.make_blueprint(db_path=tmp_path / "m.db", music_root=music_root, gen=FakeGen(),
+def test_blueprint_is_named_jukebox(store, tmp_path, music_root):
+    bp = web.make_blueprint(db_path=tmp_path / "music.db", music_root=music_root, gen=FakeGen(),
                             emb=FakeEmb(), source=photos(), photo_url=host_photo_url)
     assert bp.name == "jukebox"
+
+
+def test_missing_database_stops_registration_and_creates_nothing(tmp_path, music_root):
+    missing = tmp_path / "typo" / "music.db"
+    with pytest.raises(FileNotFoundError) as info:
+        web.make_blueprint(db_path=missing, music_root=music_root, gen=FakeGen(),
+                           emb=FakeEmb(), source=photos(), photo_url=host_photo_url)
+    assert str(info.value) == "jukebox database not found"  # fixed text: no path in it
+    assert not missing.exists() and not missing.parent.exists()
+
+
+def test_a_directory_is_not_a_database(tmp_path, music_root):
+    with pytest.raises(FileNotFoundError):
+        web.make_blueprint(db_path=music_root, music_root=music_root, gen=FakeGen(),
+                           emb=FakeEmb(), source=photos(), photo_url=host_photo_url)
 
 
 # ---- /api/songs -------------------------------------------------------------
@@ -194,6 +209,64 @@ def test_pick_photo_url_failure_is_502_without_detail(store, tmp_path, music_roo
     assert resp.get_json() == {"error": "photo link unavailable"}
 
 
+def seven_hits_source():
+    return FakePhotoSource([hit("p1", 0.9), hit("p2", 0.8), hit("p3", 0.7)])
+
+
+def test_pick_drops_only_the_photo_whose_link_fails(store, tmp_path, music_root):
+    def url(rel):
+        if rel.endswith("p2.jpg"):
+            raise RuntimeError("signing key at /secret/place")
+        return "/photos/" + rel
+
+    app = build_app(tmp_path, music_root, photo_url=url, source=seven_hits_source())
+    resp = post(app.test_client(), "/api/pick", {"song_id": 1})
+    assert resp.status_code == 200
+    ids = [m["photo_id"] for m in resp.get_json()["matches"]]
+    assert sorted(ids) == ["p1", "p3"]
+    assert leaks(resp, "secret", "RuntimeError") == []
+
+
+def test_pick_with_every_link_failing_is_still_502(store, tmp_path, music_root):
+    def url(rel):
+        raise RuntimeError("signing key at /secret/place")
+
+    resp = post(build_app(tmp_path, music_root, photo_url=url,
+                          source=seven_hits_source()).test_client(), "/api/pick", {"song_id": 1})
+    assert resp.status_code == 502
+    assert resp.get_json() == {"error": "photo link unavailable"}
+
+
+def test_pick_with_an_empty_rel_path_sends_a_null_url_and_does_not_ask_the_host(
+        store, tmp_path, music_root):
+    seen = []
+
+    def url(rel):
+        seen.append(rel)
+        return "/photos/" + rel
+
+    nameless = PhotoHit(photo_id="p9", rel_path="", taken_at="1987-06-15T10:00:00",
+                        description="No file name.", tags=["harbour"], similarity=0.95)
+    source = FakePhotoSource([nameless, hit("p1", 0.9)])
+    resp = post(build_app(tmp_path, music_root, photo_url=url, source=source).test_client(),
+                "/api/pick", {"song_id": 1})
+    assert resp.status_code == 200
+    by_id = {m["photo_id"]: m for m in resp.get_json()["matches"]}
+    assert set(by_id) == {"p9", "p1"}
+    assert by_id["p9"]["photo_url"] is None and by_id["p9"]["description"] == "No file name."
+    assert by_id["p1"]["photo_url"] == "/photos/2019/p1.jpg"
+    assert "" not in seen
+
+
+def test_pick_with_only_an_empty_rel_path_is_not_a_502(store, tmp_path, music_root):
+    nameless = PhotoHit(photo_id="p9", rel_path="", taken_at=None, description="x",
+                        tags=["harbour"], similarity=0.95)
+    resp = post(build_app(tmp_path, music_root, source=FakePhotoSource([nameless])).test_client(),
+                "/api/pick", {"song_id": 1})
+    assert resp.status_code == 200
+    assert resp.get_json()["matches"][0]["photo_url"] is None
+
+
 def test_pick_photo_source_down_gives_note_and_empty_matches(store, tmp_path, music_root):
     resp = post(build_app(tmp_path, music_root, source=DownSource()).test_client(),
                 "/api/pick", {"song_id": 1})
@@ -233,6 +306,17 @@ def test_programming_errors_are_not_swallowed_or_leaked(store, tmp_path, music_r
     resp = post(app.test_client(), "/api/pick", {"song_id": 1})
     assert resp.status_code == 500
     assert leaks(resp, "secret detail", music_root, tmp_path, "Traceback", "RuntimeError") == []
+
+
+@pytest.mark.parametrize("exc", [KeyError("x"), IndexError("x"), LookupError("x")])
+def test_stray_lookup_errors_are_not_a_404(store, tmp_path, monkeypatch, music_root, exc):
+    def boom(*a, **kw):
+        raise exc
+
+    monkeypatch.setattr(web, "pick_song", boom)
+    app = build_app(tmp_path, music_root, testing=False)
+    resp = post(app.test_client(), "/api/pick", {"song_id": 1})
+    assert resp.status_code == 500
 
 
 # ---- bad request bodies -----------------------------------------------------

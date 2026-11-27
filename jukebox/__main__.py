@@ -80,12 +80,32 @@ def _tag(config: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def _embed_reset(config: Config, args: argparse.Namespace) -> int:
+    """Delete every stored song vector (after a change of embed model). Embeds nothing."""
+    from jukebox.store import open_store
+
+    if not args.yes:
+        print("jukebox: embed --reset deletes every stored song vector; add --yes to confirm",
+              file=sys.stderr)
+        return 2
+    conn = open_store(config.db_path)
+    try:
+        with conn:
+            removed = conn.execute("DELETE FROM song_vectors").rowcount
+    finally:
+        conn.close()
+    print(f"removed {removed} stored vectors; run `python -m jukebox embed` to embed again")
+    return 0
+
+
 def _embed(config: Config, args: argparse.Namespace) -> int:
     from jukebox import llm
     from jukebox.embed import DimensionMismatch, embed_pending
     from jukebox.store import open_store
     from jukebox.tagger import UNUSABLE_STREAK_LIMIT
 
+    if args.reset:
+        return _embed_reset(config, args)
     client = llm.EmbedClient(config.need("embed_host"), config.embed_model)
     conn = open_store(config.db_path)
     try:
@@ -219,6 +239,9 @@ def main(argv: list[str] | None = None) -> int:
         help="embed tagged songs that have no vector yet (needs the embed model)",
     )
     embed.add_argument("--limit", type=int, default=None, help="stop after embedding this many songs")
+    embed.add_argument("--reset", action="store_true",
+                       help="instead of embedding, delete every stored song vector (needs --yes)")
+    embed.add_argument("--yes", action="store_true", help="confirm --reset")
     trial = sub.add_parser(
         "trial",
         help="run several generate models on the same songs and write a blind comparison report",

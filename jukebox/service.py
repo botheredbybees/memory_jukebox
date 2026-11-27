@@ -24,11 +24,15 @@ MIN_LIMIT, MAX_LIMIT = 1, 100
 EMBED_DOWN_NOTE = "The embedding service is unavailable, so no photos could be matched."
 EMBED_MODEL_CHANGED_NOTE = (
     "The stored song embeddings were made with a different model. "
-    "Clear the stored vectors and run the embed command again."
+    "Run `python -m jukebox embed --reset --yes`, then `python -m jukebox embed`."
 )
 PHOTO_DOWN_NOTE = "The photo database is unavailable."
 NO_MATCHES_NOTE = "No photos matched this song."
 TAGS_APPROXIMATE_NOTE = "Tags are approximate because the language model was unavailable."
+
+
+class UnknownSong(LookupError):
+    """No song has this id. A stray KeyError or IndexError is a bug and is not this."""
 
 
 @dataclass
@@ -102,10 +106,17 @@ def search_songs(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict
     ]
 
 
-def _stored_vector(conn: sqlite3.Connection, song_id: int) -> list[float] | None:
-    """The stored vector, None if there is no row, UnusableReply if the row is unreadable."""
-    row = conn.execute("SELECT vector FROM song_vectors WHERE song_id = ?", (song_id,)).fetchone()
-    if row is None:
+def _stored_vector(conn: sqlite3.Connection, song_id: int, model: str) -> list[float] | None:
+    """The stored vector, None if there is no row or it came from another model.
+
+    A row made by a different embedding model counts as missing, so the caller
+    replaces it: vectors from two models, even of one size, are not comparable.
+    UnusableReply if the row is unreadable.
+    """
+    row = conn.execute(
+        "SELECT vector, model FROM song_vectors WHERE song_id = ?", (song_id,)
+    ).fetchone()
+    if row is None or row[1] != model:
         return None
     try:
         return validate_vector(blob_to_vector(row[0]))
@@ -116,10 +127,10 @@ def _stored_vector(conn: sqlite3.Connection, song_id: int) -> list[float] | None
 def _song_vector(conn, song_id, song, tags, emb: EmbedClient, transient: bool) -> list[float]:
     if transient:  # fallback tags are never stored, so neither is their vector
         return validate_vector(emb.embed(song_text(song, tags)))
-    vector = _stored_vector(conn, song_id)
+    vector = _stored_vector(conn, song_id, emb.model)
     if vector is None:
         embed_song(conn, song_id, emb)
-        vector = _stored_vector(conn, song_id)
+        vector = _stored_vector(conn, song_id, emb.model)
     return vector
 
 
@@ -129,12 +140,12 @@ def pick_song(conn: sqlite3.Connection, song_id: int, *, gen: GenerateClient,
     """Tag and embed the song if needed, then match it to photos.
 
     Outages never raise: they come back as an empty match list and a note.
-    Unknown songs raise LookupError; any other error is a bug and propagates.
+    Unknown songs raise UnknownSong; any other error is a bug and propagates.
     """
     try:
         song = load_song(conn, song_id)
     except KeyError:
-        raise LookupError(f"unknown song {song_id}") from None
+        raise UnknownSong(f"unknown song {song_id}") from None
     summary = {key: song[key] for key in ("song_id", "title", "artist", "album", "release_year")}
 
     tags = ensure_tags(conn, song_id, gen)

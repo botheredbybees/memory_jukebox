@@ -17,6 +17,7 @@ from jukebox.service import (
     PHOTO_DOWN_NOTE,
     TAGS_APPROXIMATE_NOTE,
     PickResult,
+    UnknownSong,
     pick_song,
     record_event,
     search_songs,
@@ -401,10 +402,9 @@ def test_pick_when_embedding_model_changed_returns_distinct_note(store):
     result = pick(store)  # the fake embedder returns 4 dimensions
     assert result.matches == []
     assert result.note == EMBED_MODEL_CHANGED_NOTE
-    assert result.note == (
-        "The stored song embeddings were made with a different model. "
-        "Clear the stored vectors and run the embed command again."
-    )
+    assert result.note == EMBED_MODEL_CHANGED_NOTE
+    assert "`python -m jukebox embed --reset --yes`" in result.note
+    assert "then `python -m jukebox embed`" in result.note
     assert result.note != EMBED_DOWN_NOTE
     assert result.tier == 1
     assert store.execute("SELECT COUNT(*) FROM song_vectors WHERE song_id = 1").fetchone()[0] == 0
@@ -433,9 +433,44 @@ def test_pick_propagates_programming_errors(store):
         pick(store, source=RaisingSource(RuntimeError("bug")))
 
 
-def test_pick_unknown_song_raises_lookup_error(store):
-    with pytest.raises(LookupError, match="unknown song 999"):
+def test_pick_unknown_song_raises_unknown_song(store):
+    with pytest.raises(UnknownSong, match="unknown song 999"):
         pick(store, 999)
+    assert issubclass(UnknownSong, LookupError)
+
+
+@pytest.mark.parametrize("exc", [KeyError("stray"), IndexError("stray"), LookupError("stray")])
+def test_pick_does_not_turn_a_stray_lookup_error_into_unknown_song(store, monkeypatch, exc):
+    def boom(*a, **kw):
+        raise exc
+
+    monkeypatch.setattr("jukebox.service.ensure_tags", boom)
+    with pytest.raises(type(exc)) as info:
+        pick(store)
+    assert not isinstance(info.value, UnknownSong)
+
+
+def test_pick_replaces_a_vector_made_by_another_model_of_the_same_size(store):
+    pick(store)
+    store.execute("UPDATE song_vectors SET model = 'older-embed', vector = ? WHERE song_id = 1",
+                  (vector_to_blob([9.0, 9.0, 9.0, 9.0]),))
+    store.commit()
+    emb = FakeEmb()
+    result = pick(store, emb=emb)
+    assert len(emb.texts) == 1  # embedded again, not matched against the old space
+    assert result.matches and result.note is None
+    model, vector = store.execute(
+        "SELECT model, vector FROM song_vectors WHERE song_id = 1").fetchone()
+    assert model == "fake-embed"
+    assert blob_to_vector(vector) == pytest.approx([0.1, 0.2, 0.3, 0.4])
+    assert count(store, "song_vectors") == 1
+
+
+def test_pick_keeps_a_vector_made_by_the_current_model(store):
+    pick(store)
+    emb = FakeEmb()
+    pick(store, emb=emb)
+    assert emb.texts == []
 
 
 def test_notes_carry_no_url_host_or_driver_text():
