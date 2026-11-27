@@ -14,6 +14,7 @@ class AlbumStats:
     attempted: int = 0
     added: int = 0
     missing_file: int = 0
+    unreadable: int = 0
     unparseable_or_wrong_root: int = 0
     no_review_text: int = 0
 
@@ -69,10 +70,15 @@ def load_album_reviews(
     for album_folder, nfo_path in conn.execute(sql, params).fetchall():
         stats.attempted += 1
         path = Path(nfo_path)
-        if not path.is_file():
-            stats.missing_file += 1
+        try:
+            if not path.is_file():
+                stats.missing_file += 1
+                continue
+            review, outcome = _read_review(path)
+        except OSError:
+            # Permissions, I/O errors: not a missing path, and never fatal.
+            stats.unreadable += 1
             continue
-        review, outcome = _read_review(path)
         if review is None:
             if outcome == "unparseable":
                 stats.unparseable_or_wrong_root += 1

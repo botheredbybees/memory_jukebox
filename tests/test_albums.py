@@ -1,7 +1,10 @@
 """Tests for the album review loader. All nfo files and songs are invented."""
 
+from pathlib import Path
+
 import pytest
 
+import jukebox.albums
 from jukebox.__main__ import main
 from jukebox.albums import AlbumStats, load_album_reviews, parse_review
 from jukebox.store import open_store
@@ -157,11 +160,11 @@ def test_albums_command_reports_rows_added(tmp_path, monkeypatch, capsys):
 
     assert main(["albums"]) == 0
     assert capsys.readouterr().out.strip() == (
-        "albums attempted 1: added 1, missing file 0, unparseable 0, no review text 0"
+        "albums attempted 1: added 1, missing file 0, unreadable 0, unparseable 0, no review text 0"
     )
     assert main(["albums"]) == 0
     assert capsys.readouterr().out.strip() == (
-        "albums attempted 0: added 0, missing file 0, unparseable 0, no review text 0"
+        "albums attempted 0: added 0, missing file 0, unreadable 0, unparseable 0, no review text 0"
     )
 
 
@@ -203,7 +206,7 @@ def test_albums_command_prints_every_count(tmp_path, monkeypatch, capsys):
     assert main(["albums"]) == 0
     captured = capsys.readouterr()
     assert captured.out.strip() == (
-        "albums attempted 4: added 1, missing file 1, unparseable 1, no review text 1"
+        "albums attempted 4: added 1, missing file 1, unreadable 0, unparseable 1, no review text 1"
     )
     assert captured.err == ""
 
@@ -228,3 +231,82 @@ def test_albums_command_needs_only_the_database_setting(monkeypatch, capsys):
     monkeypatch.delenv("JUKEBOX_DB", raising=False)
     assert main(["albums"]) == 2
     assert "JUKEBOX_DB" in capsys.readouterr().err
+
+
+def make_unreadable(monkeypatch, *names):
+    """Make Path.is_file raise PermissionError for paths whose name is in names."""
+    real_is_file = Path.is_file
+
+    def is_file(self):
+        if self.name in names:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+
+
+def test_load_album_reviews_counts_permission_errors_and_carries_on(store, tmp_path, monkeypatch):
+    locked = write_nfo(tmp_path / "locked.nfo", album_xml(review="Hidden."))
+    good = write_nfo(tmp_path / "good.nfo", album_xml(review="Good review."))
+    add_song(store, 11, "Album A Locked", locked)
+    add_song(store, 12, "Album B Good", good)
+    make_unreadable(monkeypatch, "locked.nfo")
+
+    stats = AlbumStats()
+    assert load_album_reviews(store, stats=stats) == 1
+    assert review_rows(store) == [("Album B Good", "Good review.")]
+    assert stats == AlbumStats(attempted=2, added=1, unreadable=1)
+
+
+def test_load_album_reviews_counts_read_errors_as_unreadable(store, tmp_path, monkeypatch):
+    bad = write_nfo(tmp_path / "bad.nfo", album_xml(review="Hidden."))
+    good = write_nfo(tmp_path / "good.nfo", album_xml(review="Good review."))
+    add_song(store, 11, "Album A Bad", bad)
+    add_song(store, 12, "Album B Good", good)
+    real_read = jukebox.albums._read_review
+
+    def read(path):
+        if path.name == "bad.nfo":
+            raise OSError(5, "Input/output error")
+        return real_read(path)
+
+    monkeypatch.setattr(jukebox.albums, "_read_review", read)
+
+    stats = AlbumStats()
+    assert load_album_reviews(store, stats=stats) == 1
+    assert stats == AlbumStats(attempted=2, added=1, unreadable=1)
+
+
+def test_albums_command_prints_the_unreadable_count(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "music.db"
+    locked = write_nfo(tmp_path / "locked.nfo", album_xml(review="Hidden."))
+    good = write_nfo(tmp_path / "good.nfo", album_xml(review="Good review."))
+    conn = open_store(db)
+    add_song(conn, 11, "Album A Locked", locked)
+    add_song(conn, 12, "Album B Good", good)
+    conn.close()
+    monkeypatch.setenv("JUKEBOX_DB", str(db))
+    make_unreadable(monkeypatch, "locked.nfo")
+
+    assert main(["albums"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == (
+        "albums attempted 2: added 1, missing file 0, unreadable 1, unparseable 0, no review text 0"
+    )
+    assert captured.err == ""
+
+
+def test_albums_command_fails_when_every_nfo_path_is_unreadable(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "music.db"
+    conn = open_store(db)
+    add_song(conn, 11, "Album A", write_nfo(tmp_path / "locked-a.nfo", album_xml(review="A.")))
+    add_song(conn, 12, "Album B", write_nfo(tmp_path / "locked-b.nfo", album_xml(review="B.")))
+    conn.close()
+    monkeypatch.setenv("JUKEBOX_DB", str(db))
+    make_unreadable(monkeypatch, "locked-a.nfo", "locked-b.nfo")
+
+    assert main(["albums"]) == 2
+    captured = capsys.readouterr()
+    assert "unreadable 2" in captured.out
+    assert "permissions" in captured.err
+    assert "wrong mount or path" not in captured.err

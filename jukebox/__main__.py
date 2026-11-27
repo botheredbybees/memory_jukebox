@@ -27,6 +27,7 @@ def _albums(config: Config) -> int:
     print(
         f"albums attempted {stats.attempted}: added {stats.added}, "
         f"missing file {stats.missing_file}, "
+        f"unreadable {stats.unreadable}, "
         f"unparseable {stats.unparseable_or_wrong_root}, "
         f"no review text {stats.no_review_text}"
     )
@@ -34,6 +35,13 @@ def _albums(config: Config) -> int:
         print(
             "jukebox: none of the album.nfo paths in the index exist on this machine "
             "(likely a wrong mount or path)",
+            file=sys.stderr,
+        )
+        return 2
+    if stats.attempted > 0 and stats.unreadable == stats.attempted:
+        print(
+            "jukebox: every album.nfo path in the index exists but cannot be read "
+            "(check the permissions on the music mount)",
             file=sys.stderr,
         )
         return 2
