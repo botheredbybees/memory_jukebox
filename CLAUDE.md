@@ -132,6 +132,8 @@ app.register_blueprint(bp, url_prefix="/jukebox")  # always mount under a prefix
 
 `photo_url(rel_path)` is the host's own link to a photo; the blueprint never builds one. `make_blueprint` raises `FileNotFoundError` if `db_path` is not an existing file (so a mistyped path cannot create an empty database), so register it inside a try/except that logs the error and skips the page.
 
+The optional `edit_url(rel_path)` (keyword-only, default `None`) is the host's link to open a photo in its editor: each pick match carries it as `"edit_url"` (a string or `null`; `null` when no function is given, the photo has no `rel_path`, or the function raises or returns an empty or non-string value, and the photo is still shown) and the page shows an "Open in Immich" link only for a value starting with a single `/` or `http://` or `https://`.
+
 Reel buttons: under each photo the page has Thumbs up, Thumbs down, **Never show this photo**, **Undo hide** (shown only after a hide) and **More photos**. They write `listen_log` events (`thumb_up`, `thumb_down`, `hide`, `unhide`; each needs a `photo_id`, `/api/log` answers 400 without one) and the next pick obeys them: a hidden photo is excluded for every song until an `unhide`, a thumbs-down photo is excluded for that song, a thumbs-up photo ranks first for that song. Thumbs down and Never show take the photo out of the reel at once. More photos sends the ids already shown as `exclude` to `/api/pick` and appends the new photos; when none are left it disables itself until another song is picked.
 
 ## Key implementation details

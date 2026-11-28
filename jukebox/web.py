@@ -66,8 +66,12 @@ def _audio_file(conn, music_root: Path, song_id: int) -> Path | None:
 
 def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb: EmbedClient,
                    source: PhotoSource, photo_url: Callable[[str], str],
+                   edit_url: Callable[[str], str | None] | None = None,
                    weights: Weights = Weights()) -> Blueprint:
     """Build the blueprint. `photo_url(rel_path)` is the host's link to a photo.
+    `edit_url(rel_path)` is the host's optional link to open that photo in its editor; the
+    page shows it as a link and the blueprint knows nothing more about it. A photo whose
+    link is missing, empty, not a string or fails to build still appears, without the link.
 
     Raises FileNotFoundError (fixed text, no path) if `db_path` is not an existing
     file, so a mistyped path stops registration instead of creating an empty
@@ -106,6 +110,17 @@ def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb:
         if isinstance(song_id, bool) or not isinstance(song_id, int) or not 0 <= song_id <= MAX_ID:
             return None, None, _error("song_id must be an integer", 400)
         return body, song_id, None
+
+    def edit_link(rel_path):
+        """The host's edit link for a photo, or None. Never raises: a broken host function
+        costs the photo its link, not its place in the reel, and nothing of the error leaks."""
+        if edit_url is None or not rel_path:
+            return None
+        try:
+            link = edit_url(rel_path)
+        except Exception:  # the host's callable
+            return None
+        return link if isinstance(link, str) and link else None
 
     @bp.get("/")
     def index():
@@ -170,6 +185,7 @@ def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb:
                 "score": round(m.score, 4),
                 "reason": list(m.reason),
                 "confidence": m.confidence,
+                "edit_url": edit_link(m.photo.rel_path),
             })
         if result.matches and not matches:  # every link failed
             return _error("photo link unavailable", 502)

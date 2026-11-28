@@ -254,6 +254,17 @@
   function renderCaption(match) {
     $("caption").replaceChildren(...captionParts(match));
     $("up").setAttribute("aria-pressed", String(votes[match.photo_id] === "thumb_up"));
+    setEditLink(match.edit_url);
+  }
+
+  // The host's "open in the photo editor" link. Only a site path (one leading slash, not
+  // "//host" or "/\host") or an http(s) address is accepted, with no tab or line break (the
+  // browser drops those, which could turn "/<tab>/host" into "//host"); anything else, a
+  // script URL included, hides the link and leaves it without an href.
+  function setEditLink(url) {
+    const ok = typeof url === "string" && /^(\/(?![\/\\])|https?:\/\/)[^\t\n\r]*$/.test(url);
+    if (ok) $("edit-link").setAttribute("href", url); else $("edit-link").removeAttribute("href");
+    $("edit-link").hidden = !ok;
   }
 
   function captionParts(match) {
@@ -388,6 +399,7 @@
     stopReel();
     index = 0;
     for (const img of photos) img.classList.remove("shown");
+    setEditLink(null);
     $("reel").classList.add("empty");
     $("more-photos").focus();  // the button just pressed is hidden now
   }

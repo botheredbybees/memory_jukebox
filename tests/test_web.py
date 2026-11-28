@@ -269,7 +269,7 @@ def test_pick_returns_photo_urls_reasons_and_confidence(store, client):
     assert len(data["matches"]) == 2
     for m in data["matches"]:
         assert set(m) == {"photo_url", "photo_id", "taken_at", "description", "score",
-                          "reason", "confidence"}
+                          "reason", "confidence", "edit_url"}
         assert m["photo_url"] == f"/photos/2019/{m['photo_id']}.jpg"
         assert m["confidence"] in ("high", "low")
         assert isinstance(m["reason"], list) and all(isinstance(w, str) for w in m["reason"])
@@ -360,6 +360,88 @@ def test_pick_with_only_an_empty_rel_path_is_not_a_502(store, tmp_path, music_ro
                 "/api/pick", {"song_id": 1})
     assert resp.status_code == 200
     assert resp.get_json()["matches"][0]["photo_url"] is None
+
+
+# ---- the edit link (edit_url) -----------------------------------------------
+
+def host_edit_url(rel_path):
+    return "/open-in-photos?path=" + rel_path
+
+
+def test_pick_includes_edit_url_from_the_host_function(store, tmp_path, music_root):
+    app = build_app(tmp_path, music_root, edit_url=host_edit_url)
+    resp = post(app.test_client(), "/api/pick", {"song_id": 1})
+    assert resp.status_code == 200
+    by_id = {m["photo_id"]: m for m in resp.get_json()["matches"]}
+    assert by_id["p1"]["edit_url"] == "/open-in-photos?path=2019/p1.jpg"
+    assert by_id["p2"]["edit_url"] == "/open-in-photos?path=2019/p2.jpg"
+
+
+def test_edit_url_is_null_when_no_function_is_given(store, client):
+    matches = post(client, "/api/pick", {"song_id": 1}).get_json()["matches"]
+    assert len(matches) == 2
+    assert all("edit_url" in m and m["edit_url"] is None for m in matches)
+
+
+@pytest.mark.parametrize("outcome", ["raises", "none", "int", "bytes", "list", "empty"])
+def test_edit_url_failure_keeps_the_photo_and_gives_null(store, tmp_path, music_root, outcome):
+    def edit(rel):
+        if outcome == "raises":
+            raise RuntimeError("immich key at /secret/place")
+        return {"none": None, "int": 7, "bytes": b"/x", "list": ["/x"], "empty": ""}[outcome]
+
+    app = build_app(tmp_path, music_root, edit_url=edit)
+    resp = post(app.test_client(), "/api/pick", {"song_id": 1})
+    assert resp.status_code == 200
+    matches = resp.get_json()["matches"]
+    assert sorted(m["photo_id"] for m in matches) == ["p1", "p2"]  # nothing dropped
+    assert all(m["edit_url"] is None for m in matches)
+    assert all(m["photo_url"] for m in matches)
+    assert leaks(resp, "secret", "RuntimeError", "immich") == []
+
+
+def test_edit_url_failure_for_one_photo_leaves_the_others_alone(store, tmp_path, music_root):
+    def edit(rel):
+        if rel.endswith("p2.jpg"):
+            raise RuntimeError("boom")
+        return "/open-in-photos?path=" + rel
+
+    app = build_app(tmp_path, music_root, edit_url=edit, source=seven_hits_source())
+    by_id = {m["photo_id"]: m for m in
+             post(app.test_client(), "/api/pick", {"song_id": 1}).get_json()["matches"]}
+    assert set(by_id) == {"p1", "p2", "p3"}
+    assert by_id["p2"]["edit_url"] is None
+    assert by_id["p1"]["edit_url"] == "/open-in-photos?path=2019/p1.jpg"
+    assert by_id["p3"]["edit_url"] == "/open-in-photos?path=2019/p3.jpg"
+
+
+def test_edit_url_is_called_with_the_photos_rel_path(store, tmp_path, music_root):
+    seen = []
+
+    def edit(rel):
+        seen.append(rel)
+        return "/o?p=" + rel
+
+    nameless = PhotoHit(photo_id="p9", rel_path="", taken_at=None, description="No file name.",
+                        tags=["harbour"], similarity=0.95)
+    source = FakePhotoSource([nameless, hit("p1", 0.9), hit("p2", 0.8)])
+    resp = post(build_app(tmp_path, music_root, edit_url=edit, source=source).test_client(),
+                "/api/pick", {"song_id": 1})
+    assert resp.status_code == 200
+    by_id = {m["photo_id"]: m for m in resp.get_json()["matches"]}
+    assert sorted(seen) == ["2019/p1.jpg", "2019/p2.jpg"]  # never called for the empty rel_path
+    assert by_id["p9"]["edit_url"] is None and by_id["p9"]["photo_url"] is None
+    assert by_id["p1"]["edit_url"] == "/o?p=2019/p1.jpg"
+
+
+def test_edit_url_failure_does_not_rescue_a_failing_photo_url(store, tmp_path, music_root):
+    # photo_url still drops its photo; edit_url is independent of it
+    def url(rel):
+        raise RuntimeError("signing key at /secret/place")
+
+    app = build_app(tmp_path, music_root, photo_url=url, edit_url=host_edit_url)
+    resp = post(app.test_client(), "/api/pick", {"song_id": 1})
+    assert resp.status_code == 502 and resp.get_json() == {"error": "photo link unavailable"}
 
 
 def test_pick_photo_source_down_gives_note_and_empty_matches(store, tmp_path, music_root):
@@ -951,6 +1033,31 @@ def test_script_uses_the_new_events_and_exclude():
         assert needle in text, needle
     assert NO_MORE_NOTE in text  # the page compares the server's note to this exact wording
     assert "innerHTML" not in text
+
+
+def test_template_has_the_edit_link():
+    html = (PACKAGE / "templates" / "jukebox.html").read_text(encoding="utf-8")
+    link = re.search(r'<a [^>]*id="edit-link"[^>]*>(.*?)</a>', html, re.S)
+    assert link, "no #edit-link anchor"
+    tag = link.group(0)
+    assert re.search(r"\bhidden\b", tag.split(">")[0])  # hidden until a photo has a link
+    assert 'target="_blank"' in tag
+    assert "noopener" in re.search(r'rel="([^"]*)"', tag).group(1)
+    assert "href" not in tag  # the page sets it, only for a safe value
+    assert link.group(1).strip() == "Open in Immich"
+    assert html.index('id="edit-link"') > html.index('class="controls"')  # in the reel controls
+
+
+def test_script_sets_the_edit_link_from_the_match():
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    assert "edit_url" in text and "edit-link" in text
+    assert "innerHTML" not in text
+    assert 'setAttribute("href"' in text  # never `.href =`, and only after the check below
+    assert ".href =" not in text and ".href=" not in text
+    assert "javascript:" not in text  # a safe-list, not a block-list
+    # the check: one leading slash (not "//host" or "/\host"), or http:// or https:// (the
+    # front-end URL test forbids the literal text, so the script spells it as a regex)
+    assert r"/^(\/(?![\/\\])|https?:\/\/)" in text
 
 
 def test_front_end_files_stay_small():

@@ -42,5 +42,6 @@ audio { width: 100%; margin: .75rem 0 .5rem; }
 .reel.empty .photo-only { display: none; }
 #more-photos:disabled { opacity: .6; cursor: default; }
 #hide:disabled, #down:disabled { opacity: .6; cursor: progress; }
+#edit-link { align-self: center; color: var(--accent); }
 #reel-note { color: var(--muted); margin: .5rem 0; }
 [hidden] { display: none !important; }
