@@ -199,6 +199,10 @@ def match_song(
     confidence. `prefer` holds photo ids the viewer liked; the default `liked`
     weight lifts them above every unliked candidate.
 
+    The source returns one hit per text chunk, so after the skip filter only the
+    best-similarity hit of each photo_id is kept (a tie keeps the earlier one), and
+    each photo is returned at most once.
+
     The era bonus is 0 when song_year is None, when the photo has no usable
     year, or for a probable compilation (see COMPILATION_ALBUM).
 
@@ -219,6 +223,15 @@ def match_song(
     candidates = source.nearest(vector, min(k * POOL_FACTOR + len(skip), MAX_POOL))
     if skip:
         candidates = [c for c in candidates if c.photo_id not in skip]
+    # One hit per photo: the source returns one hit per text chunk, so a photo with a
+    # long text can appear twice. Keep its best hit (a tie keeps the earlier one) in
+    # the position that hit already had, so the drift draws stay in candidate order.
+    best: dict[str, int] = {}
+    for i, c in enumerate(candidates):
+        j = best.get(c.photo_id)
+        if j is None or c.similarity > candidates[j].similarity:
+            best[c.photo_id] = i
+    candidates = [c for i, c in enumerate(candidates) if best[c.photo_id] == i]
     if not candidates:
         return []
 

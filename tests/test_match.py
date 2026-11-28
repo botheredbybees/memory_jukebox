@@ -452,6 +452,89 @@ def test_pool_is_capped_at_2000():
     assert source.calls == [(VEC, 2000)]  # 1000 * 4 is capped too
 
 
+# --- one hit per photo -------------------------------------------------------
+# The photo database holds one row per text chunk, so a photo with a long text
+# can come back twice from the nearest-chunk query.
+
+class ListSource:
+    """A source that returns its hits in exactly the order given (not sorted)."""
+
+    def __init__(self, hits):
+        self._hits = list(hits)
+
+    def nearest(self, vector, k):
+        return self._hits[:k]
+
+
+def test_duplicate_photo_ids_keep_the_best_similarity_hit():
+    source = FakePhotoSource([hit("a", 0.6), hit("a", 0.8)])
+    result = match_song(VEC, tags(), None, source, weights=NO_DRIFT)
+    assert [m.photo.photo_id for m in result] == ["a"]
+    assert result[0].photo.similarity == 0.8
+    assert result[0].score == pytest.approx(0.8)
+
+
+def test_duplicate_keeps_the_best_hit_even_when_it_comes_later_in_the_candidate_list():
+    source = ListSource([hit("a", 0.6), hit("b", 0.7), hit("a", 0.8)])
+    result = match_song(VEC, tags(), None, source, weights=NO_DRIFT)
+    assert sorted(m.photo.photo_id for m in result) == ["a", "b"]
+    assert score_of(result, "a") == pytest.approx(0.8)
+
+
+def test_duplicate_tie_keeps_the_earlier_candidate():
+    first = hit("a", 0.7, desc="first chunk")
+    second = hit("a", 0.7, desc="second chunk")
+    result = match_song(VEC, tags(), None, ListSource([first, second]), weights=NO_DRIFT)
+    assert len(result) == 1
+    assert result[0].photo is first
+    same_object_twice = match_song(VEC, tags(), None, ListSource([first, first]),
+                                   weights=NO_DRIFT)
+    assert len(same_object_twice) == 1
+
+
+def test_survivors_keep_their_original_order_for_the_drift_draws():
+    # Candidate order is a(0.6), b(0.7), a(0.8). The a(0.6) hit is dropped, so the
+    # survivors are b then a(0.8), and they take the first and second draws.
+    source = ListSource([hit("a", 0.6), hit("b", 0.7), hit("a", 0.8)])
+    draws = random.Random(3)
+    first_draw, second_draw = draws.random(), draws.random()
+    result = match_song(VEC, tags(), None, source, rng=random.Random(3))
+    assert score_of(result, "b") == pytest.approx(0.7 + 0.05 * first_draw)
+    assert score_of(result, "a") == pytest.approx(0.8 + 0.05 * second_draw)
+
+
+def test_dedupe_runs_after_skip_and_before_confidence():
+    # Both chunks of a skipped photo stay gone, and what is left (one b hit) is judged
+    # on its own: the skipped 0.9 hit does not make the song "high".
+    source = FakePhotoSource([hit("a", 0.9), hit("a", 0.3), hit("b", 0.45), hit("b", 0.2)])
+    result = match_song(VEC, tags(tier=1), None, source, skip=frozenset({"a"}),
+                        weights=NO_DRIFT)
+    assert [m.photo.photo_id for m in result] == ["b"]
+    assert result[0].photo.similarity == 0.45
+    assert result[0].confidence == "low"
+
+
+def test_a_photo_that_is_only_duplicates_of_skipped_ids_returns_empty():
+    source = FakePhotoSource([hit("a", 0.9), hit("a", 0.3)])
+    assert match_song(VEC, tags(), None, source, skip=frozenset({"a"})) == []
+
+
+def test_dedupe_applies_before_k_so_duplicates_do_not_use_up_places():
+    source = FakePhotoSource([hit("a", 0.9), hit("a", 0.85), hit("b", 0.8), hit("c", 0.7)])
+    result = match_song(VEC, tags(), None, source, k=2, weights=NO_DRIFT)
+    assert [m.photo.photo_id for m in result] == ["a", "b"]
+
+
+def test_no_duplicates_gives_identical_output_and_draws():
+    hits = [hit("a", 0.8), hit("b", 0.79), hit("c", 0.78)]
+    draws = random.Random(11)
+    expected = {pid: sim + 0.05 * draws.random()
+                for pid, sim in (("a", 0.8), ("b", 0.79), ("c", 0.78))}
+    result = match_song(VEC, tags(), None, FakePhotoSource(hits), rng=random.Random(11))
+    assert {m.photo.photo_id: m.score for m in result} == pytest.approx(expected)
+    assert [m.photo.photo_id for m in result] == sorted(expected, key=expected.get, reverse=True)
+
+
 # --- Weights ---------------------------------------------------------------
 
 def test_liked_weight_is_validated_and_defaults_to_one():
