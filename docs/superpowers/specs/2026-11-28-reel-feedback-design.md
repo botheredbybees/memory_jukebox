@@ -18,10 +18,10 @@ and the page must honour it at once and next time.
 - Goal: **More photos** appends the next batch of photos for the same song, skipping everything already
   shown or hidden. A first pick returns 24 photos instead of 12.
 - Non-goal: no change to the photo database. It stays read-only. Corrections to a photo's description
-  or embedding are a separate piece of work (JUKEBOX-005); hiding is the jukebox's own remedy.
+  or embedding are a separate piece of work in the photo repository; hiding is the jukebox's own remedy.
 - Goal: each photo carries an **Open in Immich** link when the host app supplies one, opening the photo's
   Immich page in a new tab so its description and tags can be edited there. Edits made in Immich do not
-  reach the database the jukebox reads (JUKEBOX-005), so the link is for viewing and for the owner's
+  reach the database the jukebox reads, so the link is for viewing and for the owner's
   memoir notes, not a fix for a caption; the hide button is the remedy for a bad caption. The jukebox
   does not know about Immich: it only shows a URL the host gives it.
 - Anti-goal: a hidden photo must never come back by another route (a later pick, More photos, another song,

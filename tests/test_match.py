@@ -189,7 +189,7 @@ def test_reason_falls_back_when_song_has_no_tags():
     assert result[0].reason == ["similar mood"]
 
 
-# --- word-level reasons (JUKEBOX-003) ------------------------------------------
+# --- word-level reasons -------------------------------------------------------
 
 def reason_for(song, photo_tags=(), desc=""):
     source = FakePhotoSource([hit("a", 0.9, tags=photo_tags, desc=desc)])
