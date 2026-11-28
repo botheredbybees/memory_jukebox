@@ -72,6 +72,9 @@ def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb:
     `edit_url(rel_path)` is the host's optional link to open that photo in its editor; the
     page shows it as a link and the blueprint knows nothing more about it. A photo whose
     link is missing, empty, not a string or fails to build still appears, without the link.
+    Both functions are called synchronously for every kept photo on every pick (24 by
+    default, up to 48), so each must return a plain string with no I/O; do any slow work
+    when the link is clicked, not when it is built.
 
     Raises FileNotFoundError (fixed text, no path) if `db_path` is not an existing
     file, so a mistyped path stops registration instead of creating an empty

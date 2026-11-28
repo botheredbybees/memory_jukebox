@@ -109,7 +109,8 @@ class PhotoHit:
 
 class PhotoSource(Protocol):
     def nearest(self, vector: list[float], k: int) -> list[PhotoHit]:
-        """Up to k photos closest to `vector`, best first."""
+        """Up to k hits closest to `vector`, best first. A hit is one chunk of a photo, so a
+        photo with long text can appear twice; the matcher keeps its best hit."""
         ...
 
 
@@ -119,9 +120,11 @@ class PhotoSourceUnavailable(Exception):
 
 
 # Photos are rows of documents with source_type = 'photo'; their embeddings
-# live in document_chunks (one chunk per photo). The HNSW index there uses
-# cosine ops, so `<=>` is the distance and similarity = 1 - distance. The
-# vector is a bound parameter (a pgvector text literal), never part of the SQL.
+# live in document_chunks (usually one chunk per photo, two when its text is over
+# 2000 characters, so the query returns one hit per chunk and match_song keeps the best
+# hit per photo_id). The HNSW index there uses cosine ops, so `<=>` is the distance and
+# similarity = 1 - distance. The vector is a bound parameter (a pgvector text literal),
+# never part of the SQL.
 NEAREST_SQL = """
 SELECT d.id,
        d.metadata->>'rel_path',
