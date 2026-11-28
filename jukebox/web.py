@@ -28,6 +28,7 @@ MAX_ID = 2 ** 63 - 1  # SQLite integers are signed 64-bit
 MAX_PHOTO_ID_LEN = 200
 MAX_EXCLUDE = 1000  # photo ids a pick may be told to skip
 MAX_K = 48  # photos in one pick
+PHOTO_EVENTS = {"hide", "unhide", "thumb_up", "thumb_down"}  # events that are about one photo
 AUDIO_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4"}  # the rest come from mimetypes
 
 
@@ -196,6 +197,8 @@ def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb:
         if photo_id is not None and (not isinstance(photo_id, str)
                                      or len(photo_id) > MAX_PHOTO_ID_LEN):
             return _error("photo_id must be a short string or null", 400)
+        if event in PHOTO_EVENTS and not photo_id:  # missing, null or empty: fail loudly
+            return _error("photo_id is required for this event", 400)
         with db() as conn:
             if conn.execute("SELECT 1 FROM songs WHERE song_id = ?", (song_id,)).fetchone() is None:
                 return _error("unknown song", 404)

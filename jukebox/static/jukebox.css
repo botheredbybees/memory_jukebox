@@ -39,4 +39,7 @@ audio { width: 100%; margin: .75rem 0 .5rem; }
 #caption { min-height: 3rem; margin: .5rem 0; }
 .badge { display: inline-block; margin-left: .5rem; padding: 0 .5rem; border: 1px solid var(--muted); border-radius: 1rem; font-size: .8rem; color: var(--muted); }
 .controls { display: flex; flex-wrap: wrap; gap: .5rem; }
+.reel.empty .photo-only { display: none; }
+#more-photos:disabled { opacity: .6; cursor: default; }
+#reel-note { color: var(--muted); margin: .5rem 0; }
 [hidden] { display: none !important; }

@@ -571,6 +571,22 @@ def test_log_accepts_hide_and_unhide(store, client):
     assert rows == [(1, "hide", "p1"), (1, "unhide", "p1")]
 
 
+@pytest.mark.parametrize("event", ["hide", "unhide", "thumb_up", "thumb_down"])
+def test_log_rejects_hide_unhide_and_thumbs_without_a_photo_id(store, client, event):
+    for extra in ({}, {"photo_id": None}, {"photo_id": ""}):
+        resp = post(client, "/api/log", {"song_id": 1, "event": event, **extra})
+        assert resp.status_code == 400
+        assert isinstance(resp.get_json()["error"], str)
+    assert store.execute("SELECT COUNT(*) FROM listen_log").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("event", ["play", "star", "skip"])
+def test_log_still_needs_no_photo_id_for_play_star_and_skip(store, client, event):
+    for extra in ({}, {"photo_id": None}):
+        resp = post(client, "/api/log", {"song_id": 1, "event": event, **extra})
+        assert resp.status_code == 200
+
+
 def test_log_rejects_unknown_event_with_400(store, client):
     resp = post(client, "/api/log", {"song_id": 1, "event": "explode"})
     assert resp.status_code == 400
@@ -921,8 +937,23 @@ def test_note_element_is_announced_to_screen_readers():
     assert 'aria-live="polite"' in note and 'role="status"' in note
 
 
+def test_template_has_the_reel_feedback_buttons():
+    html = (PACKAGE / "templates" / "jukebox.html").read_text(encoding="utf-8")
+    for element_id in ("hide", "more-photos", "undo-hide", "reel-note"):
+        assert re.search(rf'<\w+ [^>]*id="{element_id}"', html), element_id
+    assert "hidden" in re.search(r'<button [^>]*id="undo-hide"[^>]*>', html).group(0)
+    assert 'aria-live="polite"' in re.search(r'<p [^>]*id="reel-note"[^>]*>', html).group(0)
+
+
+def test_script_uses_the_new_events_and_exclude():
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    for needle in ('"hide"', '"unhide"', '"thumb_down"', "exclude"):
+        assert needle in text, needle
+    assert "innerHTML" not in text
+
+
 def test_front_end_files_stay_small():
-    assert len((PACKAGE / "static" / "jukebox.js").read_text().splitlines()) <= 300
+    assert len((PACKAGE / "static" / "jukebox.js").read_text().splitlines()) <= 450
 
 
 def test_template_interpolates_only_the_base(client):

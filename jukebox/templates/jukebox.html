@@ -30,17 +30,21 @@
     <p id="error" role="alert"></p>
 
     <div class="reel" id="reel" hidden>
-      <div class="frame">
+      <div class="frame photo-only">
         <img id="photo-a" alt="">
         <img id="photo-b" alt="">
       </div>
-      <p id="caption" aria-live="polite"></p>
+      <p id="caption" class="photo-only" aria-live="polite"></p>
       <div class="controls">
-        <button type="button" id="prev">Previous</button>
-        <button type="button" id="next">Next</button>
-        <button type="button" id="up" aria-label="Good match">Thumbs up</button>
-        <button type="button" id="down" aria-label="Poor match">Thumbs down</button>
+        <button type="button" id="prev" class="photo-only">Previous</button>
+        <button type="button" id="next" class="photo-only">Next</button>
+        <button type="button" id="up" class="photo-only" aria-label="Good match">Thumbs up</button>
+        <button type="button" id="down" class="photo-only" aria-label="Poor match">Thumbs down</button>
+        <button type="button" id="hide" class="photo-only">Never show this photo</button>
+        <button type="button" id="more-photos">More photos</button>
+        <button type="button" id="undo-hide" hidden>Undo hide</button>
       </div>
+      <p id="reel-note" role="status" aria-live="polite"></p>
     </div>
   </section>
 </main>

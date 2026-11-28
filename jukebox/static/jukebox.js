@@ -7,6 +7,8 @@
   const SKIP_BEFORE_S = 30;    // picking another song before this counts as a skip
   const FAVOURITES_PAGE = 50;  // favourites fetched per click
   const NO_PHOTOS = "No photos matched this song.";
+  const NO_MORE = "No more photos for this song.";  // the server's note, jukebox.service.NO_MORE_NOTE
+  const MAX_EXCLUDE = 1000;    // photo ids one pick may be told to skip (the server's limit)
   const AUDIO_FAILED = "This song's audio could not be loaded.";
 
   const $ = (id) => document.getElementById(id);
@@ -22,13 +24,18 @@
   let front = 0;               // which of the two <img> is showing
   let timer = null;
   let pickToken = 0;           // lets a slow reply for an older pick be ignored
-  let votes = {};              // photo_id -> "thumb_up" | "thumb_down", this song only
+  let votes = {};              // photo_id -> "thumb_up", this song only
   let pickFailed = false;      // the last pick request for songId failed, so a click retries it
   let audioFailed = false;     // this song's audio did not load, so it never played
   let serverNote = "";         // the note that came with the photos
   let listToken = 0;           // lets a slow reply for an older list (search or favourites) be ignored
   let favShown = 0;            // favourites already in the list
   let favLoading = false;      // a favourites page is being fetched
+  let seen = new Set();        // photo_ids shown or fetched for this song, removed ones too
+  let busy = false;            // a hide, thumbs down or undo is being saved: ignore further clicks
+  let lastHidden = null;       // {match, at, next} for Undo hide: what Never show last removed
+  let moreBusy = false;        // a More photos request is in flight
+  let noMore = "";             // the server's "no more photos" note; More photos stays off until a new song
 
   function showError(message) { $("error").textContent = message || ""; }
 
@@ -51,10 +58,11 @@
     return resp.json();
   }
 
-  // Logging never interrupts the music; a failure only shows a short message.
+  // Logging never interrupts the music; a failure only shows a short message. The promise
+  // says whether it was saved (it never rejects), for the buttons that act on the answer.
   function log(event, photoId) {
-    api("api/log", { song_id: songId, event: event, photo_id: photoId || null })
-      .catch((e) => showError("Could not save that: " + e.message));
+    return api("api/log", { song_id: songId, event: event, photo_id: photoId || null })
+      .then(() => true, (e) => { showError("Could not save that: " + e.message); return false; });
   }
 
   // ---- search ---------------------------------------------------------------
@@ -155,6 +163,13 @@
     pickFailed = false;
     votes = {};
     matches = [];
+    seen = new Set();
+    busy = moreBusy = false;
+    lastHidden = null;
+    noMore = "";
+    $("undo-hide").hidden = true;
+    $("reel-note").textContent = "";
+    updateMore();
     showError("");
     serverNote = "Finding photos...";
     renderNote();
@@ -183,6 +198,7 @@
     }
     if (token !== pickToken) return;  // another song was picked meanwhile
     matches = data.matches;
+    seen = new Set(matches.map((m) => m.photo_id));
     serverNote = data.note || (matches.length ? "" : NO_PHOTOS);
     renderNote();
     if (matches.length) startReel();
@@ -193,6 +209,7 @@
   function startReel() {
     index = 0;
     $("reel").hidden = false;
+    $("reel").classList.remove("empty");
     for (const img of photos) img.classList.remove("shown");
     show(0, true);
     startTimer();
@@ -211,6 +228,7 @@
   // Load the photo into the hidden <img>, then cross-fade to it (CSS does the fade,
   // and turns it off when the user prefers reduced motion).
   function show(i, first) {
+    if (!matches.length) return;  // nothing to show (and no remainder by zero)
     index = (i + matches.length) % matches.length;
     const match = matches[index];
     const next = photos[first ? front : 1 - front];
@@ -231,7 +249,6 @@
   function renderCaption(match) {
     $("caption").replaceChildren(...captionParts(match));
     $("up").setAttribute("aria-pressed", String(votes[match.photo_id] === "thumb_up"));
-    $("down").setAttribute("aria-pressed", String(votes[match.photo_id] === "thumb_down"));
   }
 
   function captionParts(match) {
@@ -267,6 +284,105 @@
     renderCaption(matches[index]);
   }
 
+  // ---- never show, thumbs down, undo, more photos ----------------------------
+
+  // Thumbs down and Never show: save the choice first, then take the photo out of the reel
+  // and move on to the one that follows it. A photo that could not be saved stays. `busy`
+  // makes a second click wait, so a double click cannot skip two photos.
+  async function removeCurrent(event) {
+    if (busy || !matches.length) return;
+    busy = true;
+    const mine = pickToken;
+    const match = matches[index];
+    const saved = await log(event, match.photo_id);
+    if (mine !== pickToken) return;  // another song was picked meanwhile; loadSong cleared busy
+    busy = false;
+    const at = matches.indexOf(match);
+    if (!saved || at < 0) return;
+    matches.splice(at, 1);
+    if (!matches.length) emptyReel();
+    else if (at < index) index -= 1;  // the reel had moved past it: the photo on screen stays
+    else if (at === index) { show(at); startTimer(); }  // the next photo takes its place (wraps)
+    if (event === "hide") {
+      lastHidden = { match, at, next: matches[index] };
+      $("undo-hide").hidden = false;
+    }
+    renderReelNote();
+  }
+
+  // Undo hide puts the last hidden photo back at its old position (clamped). It is shown
+  // if the reel is empty or still on the photo that took its place; otherwise the photo
+  // on screen stays and the note says it is back.
+  async function undoHide() {
+    if (busy || !lastHidden) return;
+    busy = true;
+    const mine = pickToken;
+    const { match, at, next } = lastHidden;
+    const saved = await log("unhide", match.photo_id);
+    if (mine !== pickToken) return;
+    busy = false;
+    if (!saved) return;
+    lastHidden = null;
+    $("undo-hide").hidden = true;
+    const wasEmpty = !matches.length;
+    const onNext = matches[index] === next;
+    const pos = Math.min(at, matches.length);
+    matches.splice(pos, 0, match);
+    if (wasEmpty) startReel();
+    else if (onNext) { show(pos); startTimer(); }
+    else if (pos <= index) index += 1;
+    renderReelNote(wasEmpty || onNext ? "" : "The photo is back in the reel.");
+    $("hide").focus();  // the Undo button just went away
+  }
+
+  // More photos: ask for photos not seen yet for this song and append them; the photo on
+  // screen stays. A reply for a song that is no longer current is ignored.
+  async function morePhotos() {
+    if (moreBusy || noMore || songId === null) return;
+    moreBusy = true;
+    updateMore();
+    const mine = pickToken;
+    let data, failure;
+    try {
+      data = await api("api/pick", { song_id: songId, exclude: [...seen].slice(-MAX_EXCLUDE) });
+    } catch (e) {
+      failure = e;
+    }
+    if (mine !== pickToken) return;  // another song was picked meanwhile
+    moreBusy = false;
+    let extra = "";
+    if (failure) {
+      showError("More photos: " + failure.message);
+    } else {
+      const fresh = data.matches.filter((m) => !seen.has(m.photo_id));
+      const wasEmpty = !matches.length;
+      for (const m of fresh) { seen.add(m.photo_id); matches.push(m); }
+      if (fresh.length && wasEmpty) startReel();
+      if (!fresh.length) {  // no more photos for good, or an outage note worth a retry
+        const note = data.note || NO_MORE;
+        if (note === NO_MORE) noMore = note; else extra = note;
+      }
+    }
+    updateMore();
+    renderReelNote(extra);
+  }
+
+  function emptyReel() {
+    stopReel();
+    index = 0;
+    for (const img of photos) img.classList.remove("shown");
+    $("reel").classList.add("empty");
+    $("more-photos").focus();  // the button just pressed is hidden now
+  }
+
+  function updateMore() { $("more-photos").disabled = moreBusy || noMore !== ""; }
+
+  // Says the reel is empty (and what to do), plus the server's no-more note and `extra`.
+  function renderReelNote(extra) {
+    const gone = matches.length ? "" : "No photos left." + (noMore ? "" : " Try More photos.");
+    $("reel-note").textContent = [gone, noMore, extra].filter(Boolean).join(" ");
+  }
+
   // ---- wiring ---------------------------------------------------------------
 
   audio.addEventListener("error", () => {
@@ -280,7 +396,10 @@
   $("prev").addEventListener("click", () => step(-1));
   $("next").addEventListener("click", () => step(1));
   $("up").addEventListener("click", () => vote("thumb_up"));
-  $("down").addEventListener("click", () => vote("thumb_down"));
+  $("down").addEventListener("click", () => removeCurrent("thumb_down"));
+  $("hide").addEventListener("click", () => removeCurrent("hide"));
+  $("undo-hide").addEventListener("click", undoHide);
+  $("more-photos").addEventListener("click", morePhotos);
   $("star").addEventListener("click", () => {
     if (songId === null) return;
     $("star").setAttribute("aria-pressed", "true");
