@@ -8,6 +8,7 @@
   const FAVOURITES_PAGE = 50;  // favourites fetched per click
   const NO_PHOTOS = "No photos matched this song.";
   const NO_MORE = "No more photos for this song.";  // the server's note, jukebox.service.NO_MORE_NOTE
+  const REMOVE_COOLDOWN_MS = 600;  // after a removal, Never show and Thumbs down wait this long
   const MAX_EXCLUDE = 1000;    // photo ids one pick may be told to skip (the server's limit)
   const AUDIO_FAILED = "This song's audio could not be loaded.";
 
@@ -33,6 +34,7 @@
   let favLoading = false;      // a favourites page is being fetched
   let seen = new Set();        // photo_ids shown or fetched for this song, removed ones too
   let busy = false;            // a hide, thumbs down or undo is being saved: ignore further clicks
+  let cooldown = null;         // timer: for a moment after a removal, removal clicks are ignored
   let lastHidden = null;       // {match, at, next} for Undo hide: what Never show last removed
   let moreBusy = false;        // a More photos request is in flight
   let noMore = "";             // the server's "no more photos" note; More photos stays off until a new song
@@ -165,6 +167,9 @@
     matches = [];
     seen = new Set();
     busy = moreBusy = false;
+    clearTimeout(cooldown);
+    cooldown = null;
+    updateRemoveButtons();
     lastHidden = null;
     noMore = "";
     $("undo-hide").hidden = true;
@@ -286,19 +291,34 @@
 
   // ---- never show, thumbs down, undo, more photos ----------------------------
 
+  // Saves a choice with `busy` set (cleared in finally). True only if it was saved and no
+  // other song was picked meanwhile (loadSong has reset the state in that case).
+  async function saveChoice(event, photoId) {
+    busy = true;
+    updateRemoveButtons();
+    const mine = pickToken;
+    let saved = false;
+    try {
+      saved = await log(event, photoId);
+    } finally {
+      if (mine === pickToken) { busy = false; updateRemoveButtons(); }
+    }
+    return saved && mine === pickToken;
+  }
+
   // Thumbs down and Never show: save the choice first, then take the photo out of the reel
   // and move on to the one that follows it. A photo that could not be saved stays. `busy`
-  // makes a second click wait, so a double click cannot skip two photos.
+  // (while saving) and `cooldown` (for REMOVE_COOLDOWN_MS after a removal, so the second
+  // click of a human double click lands on nothing) ignore clicks, so a double click cannot
+  // skip two photos. A failed save starts no cooldown.
   async function removeCurrent(event) {
-    if (busy || !matches.length) return;
-    busy = true;
-    const mine = pickToken;
+    if (busy || cooldown !== null || !matches.length) return;
     const match = matches[index];
-    const saved = await log(event, match.photo_id);
-    if (mine !== pickToken) return;  // another song was picked meanwhile; loadSong cleared busy
-    busy = false;
+    if (!await saveChoice(event, match.photo_id)) return;
     const at = matches.indexOf(match);
-    if (!saved || at < 0) return;
+    if (at < 0) return;
+    cooldown = setTimeout(() => { cooldown = null; updateRemoveButtons(); }, REMOVE_COOLDOWN_MS);
+    updateRemoveButtons();
     matches.splice(at, 1);
     if (!matches.length) emptyReel();
     else if (at < index) index -= 1;  // the reel had moved past it: the photo on screen stays
@@ -315,13 +335,8 @@
   // on screen stays and the note says it is back.
   async function undoHide() {
     if (busy || !lastHidden) return;
-    busy = true;
-    const mine = pickToken;
     const { match, at, next } = lastHidden;
-    const saved = await log("unhide", match.photo_id);
-    if (mine !== pickToken) return;
-    busy = false;
-    if (!saved) return;
+    if (!await saveChoice("unhide", match.photo_id)) return;
     lastHidden = null;
     $("undo-hide").hidden = true;
     const wasEmpty = !matches.length;
@@ -341,15 +356,17 @@
     if (moreBusy || noMore || songId === null) return;
     moreBusy = true;
     updateMore();
+    if ($("error").textContent.startsWith("More photos: ")) showError("");  // an earlier try's
     const mine = pickToken;
     let data, failure;
     try {
       data = await api("api/pick", { song_id: songId, exclude: [...seen].slice(-MAX_EXCLUDE) });
     } catch (e) {
       failure = e;
+    } finally {
+      if (mine === pickToken) { moreBusy = false; updateMore(); }
     }
     if (mine !== pickToken) return;  // another song was picked meanwhile
-    moreBusy = false;
     let extra = "";
     if (failure) {
       showError("More photos: " + failure.message);
@@ -373,6 +390,15 @@
     for (const img of photos) img.classList.remove("shown");
     $("reel").classList.add("empty");
     $("more-photos").focus();  // the button just pressed is hidden now
+  }
+
+  // Never show and Thumbs down are off (and aria-busy) while a save is pending or cooling down.
+  function updateRemoveButtons() {
+    const off = busy || cooldown !== null;
+    for (const id of ["hide", "down"]) {
+      $(id).disabled = off;
+      if (off) $(id).setAttribute("aria-busy", "true"); else $(id).removeAttribute("aria-busy");
+    }
   }
 
   function updateMore() { $("more-photos").disabled = moreBusy || noMore !== ""; }

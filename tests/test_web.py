@@ -949,6 +949,7 @@ def test_script_uses_the_new_events_and_exclude():
     text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
     for needle in ('"hide"', '"unhide"', '"thumb_down"', "exclude"):
         assert needle in text, needle
+    assert NO_MORE_NOTE in text  # the page compares the server's note to this exact wording
     assert "innerHTML" not in text
 
 
