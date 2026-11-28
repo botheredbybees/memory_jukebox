@@ -247,6 +247,7 @@
     next.onload = reveal;
     next.onerror = () => { next.removeAttribute("src"); reveal(); };
     next.alt = match.description || "A photo";
+    next.dataset.photo = match.photo_id;  // which photo this <img> holds, so a removal can find it
     if (match.photo_url) next.src = match.photo_url; else next.onerror();
     renderCaption(match);
   }
@@ -331,6 +332,8 @@
     cooldown = setTimeout(() => { cooldown = null; updateRemoveButtons(); }, REMOVE_COOLDOWN_MS);
     updateRemoveButtons();
     matches.splice(at, 1);
+    // The photo leaves the screen now, not when the next one has loaded (the frame may be empty a moment).
+    for (const p of photos) if (p.dataset.photo === match.photo_id) { p.classList.remove("shown"); p.removeAttribute("src"); }
     if (!matches.length) emptyReel();
     else if (at < index) index -= 1;  // the reel had moved past it: the photo on screen stays
     else if (at === index) { show(at); startTimer(); }  // the next photo takes its place (wraps)

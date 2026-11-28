@@ -1060,6 +1060,41 @@ def test_script_sets_the_edit_link_from_the_match():
     assert r"/^(\/(?![\/\\])|https?:\/\/)" in text
 
 
+# The page's safe-list for the "Open in Immich" href, pinned here so the check does not
+# rest on a throwaway harness. JS `$` (no m flag) matches only at the very end; Python's
+# matches before a trailing newline too, hence `\Z` in the translation.
+EDIT_LINK_LITERAL = r"/^(\/(?![\/\\])|https?:\/\/)[^\t\n\r]*$/"
+
+
+def edit_link_pattern():
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    found = re.search(r"/\^\(\\/.*?\$/(?=\.test\()", text)  # up to `.test(`: so, no flags
+    assert found and found.group(0) == EDIT_LINK_LITERAL, "the page's link safe-list changed"
+    body = found.group(0)[1:-1]
+    return re.compile(body.replace("\\/", "/")[:-1] + r"\Z")
+
+
+@pytest.mark.parametrize("url", [
+    "//x", "///x", "/\\x", "\\\\x", "/\t/x", "/\nx", "/\rx", "/x\n", "javascript:alert(1)",
+    "JAVASCRIPT:x", " /x", "data:text/html,x", "HTTP://x", "https:/x", "", "x",
+])
+def test_edit_link_safe_list_rejects_hostile_values(url):
+    assert not edit_link_pattern().search(url), repr(url)
+
+
+@pytest.mark.parametrize("url", [
+    "/x?y=1", "/jukebox/open-in-immich?path=a%20b.jpg", "https://h/x", "http://h/x",
+])
+def test_edit_link_safe_list_accepts_site_paths_and_http_addresses(url):
+    assert edit_link_pattern().search(url), repr(url)
+
+
+def test_script_gives_the_edit_link_an_href_only_when_it_is_safe():
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    assert 'removeAttribute("href")' in text  # an unsafe or missing value leaves no href
+    assert 'setAttribute("href"' in text
+
+
 def test_front_end_files_stay_small():
     assert len((PACKAGE / "static" / "jukebox.js").read_text().splitlines()) <= 450
 
