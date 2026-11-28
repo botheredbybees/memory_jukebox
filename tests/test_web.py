@@ -1095,6 +1095,26 @@ def test_script_gives_the_edit_link_an_href_only_when_it_is_safe():
     assert 'setAttribute("href"' in text
 
 
+def test_a_removed_photos_image_shows_nothing_at_once():
+    # Never show / Thumbs down take the photo's src away, but the <img> fades out for 1.2 s and
+    # a src-less <img> shows a broken-image icon and its alt text: the hidden photo's description.
+    # The script empties the tag and the alt of that <img> and the stylesheet hides a tag-less one.
+    css = (PACKAGE / "static" / "jukebox.css").read_text(encoding="utf-8")
+    rule = re.search(r'\.frame img\[data-photo=""\]\s*\{([^}]*)\}', css)
+    assert rule, 'no .frame img[data-photo=""] rule'
+    assert re.search(r"visibility:\s*hidden", rule.group(1))
+    assert re.search(r"transition:\s*none", rule.group(1))  # no fade-out either
+    # not a blanket rule: an <img> without src but with a tag is the deliberate fallback (it
+    # shows its alt text when a photo has no link or its file fails to load)
+    assert ":not([src])" not in css and "img[src]" not in css
+    text = (PACKAGE / "static" / "jukebox.js").read_text(encoding="utf-8")
+    line = next(l for l in text.splitlines() if "p.dataset.photo === match.photo_id" in l)
+    assert 'p.removeAttribute("src")' in line
+    assert 'p.alt = ""' in line  # the description cannot leak by any other route
+    assert 'p.dataset.photo = ""' in line  # the tag the stylesheet keys on
+    assert "next.dataset.photo = match.photo_id" in text  # show() tags the <img> again when it loads a photo
+
+
 def test_front_end_files_stay_small():
     assert len((PACKAGE / "static" / "jukebox.js").read_text().splitlines()) <= 450
 
