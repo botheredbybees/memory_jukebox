@@ -11,7 +11,7 @@ from jukebox import web
 from jukebox.llm import ModelUnavailable
 from jukebox.match import Weights
 from jukebox.photos import FakePhotoSource, PhotoHit, PhotoSourceUnavailable
-from jukebox.service import EMBED_DOWN_NOTE, PHOTO_DOWN_NOTE
+from jukebox.service import EMBED_DOWN_NOTE, NO_MORE_NOTE, PHOTO_DOWN_NOTE
 
 STATIC = "/jukebox-static"  # the blueprint's static URL; never the host's own /static
 AUDIO = b"ID3" + bytes(range(200))  # 203 bytes of pretend mp3
@@ -392,6 +392,107 @@ def test_pick_passes_weights_through(store, tmp_path, music_root):
     assert all(m["score"] == 0.0 for m in data["matches"])
 
 
+# ---- /api/pick: exclude, k and feedback ---------------------------------------
+
+def five_photo_app(tmp_path, music_root, **kw):
+    """Five photos, similarity 0.9 down to 0.5; no drift, so the order is fixed."""
+    source = FakePhotoSource([hit(f"p{i}", 0.9 - 0.1 * (i - 1)) for i in range(1, 6)])
+    return build_app(tmp_path, music_root, source=source, weights=Weights(drift=0.0), **kw)
+
+
+def pick_ids(client, body):
+    resp = post(client, "/api/pick", body)
+    assert resp.status_code == 200
+    return [m["photo_id"] for m in resp.get_json()["matches"]]
+
+
+def test_pick_accepts_exclude_and_k(store, tmp_path, music_root):
+    client = five_photo_app(tmp_path, music_root).test_client()
+    assert pick_ids(client, {"song_id": 1}) == ["p1", "p2", "p3", "p4", "p5"]
+    assert pick_ids(client, {"song_id": 1, "exclude": ["p1", "p3"]}) == ["p2", "p4", "p5"]
+    assert pick_ids(client, {"song_id": 1, "k": 2}) == ["p1", "p2"]
+    assert pick_ids(client, {"song_id": 1, "exclude": ["p1"], "k": 2}) == ["p2", "p3"]
+    # Ids that match nothing, and an empty or null exclude, change nothing.
+    assert pick_ids(client, {"song_id": 1, "exclude": ["nope"], "k": 1}) == ["p1"]
+    assert pick_ids(client, {"song_id": 1, "exclude": []}) == ["p1", "p2", "p3", "p4", "p5"]
+    assert pick_ids(client, {"song_id": 1, "exclude": None}) == ["p1", "p2", "p3", "p4", "p5"]
+
+
+@pytest.mark.parametrize("k", [1, 48])
+def test_pick_accepts_the_k_limits(store, client, k):
+    assert post(client, "/api/pick", {"song_id": 1, "k": k}).status_code == 200
+
+
+def test_pick_accepts_the_largest_allowed_exclude(store, client):
+    exclude = ["x" * 200] + [f"id{i}" for i in range(999)]
+    assert len(exclude) == 1000
+    assert post(client, "/api/pick", {"song_id": 1, "exclude": exclude}).status_code == 200
+
+
+def test_pick_says_no_more_photos_when_exclude_leaves_nothing(store, client):
+    resp = post(client, "/api/pick", {"song_id": 1, "exclude": ["p1", "p2"]})
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["matches"] == []
+    assert data["note"] == NO_MORE_NOTE == "No more photos for this song."
+
+
+@pytest.mark.parametrize("extra", [
+    {"exclude": "p1"}, {"exclude": 5}, {"exclude": True}, {"exclude": {"a": "b"}},
+    {"exclude": [1]}, {"exclude": ["a", None]}, {"exclude": [["a"]]}, {"exclude": [True]},
+    {"exclude": ["a", {"id": "b"}]},
+    {"exclude": ["x" * 201]},
+    {"exclude": [f"id{i}" for i in range(1001)]},
+    {"k": True}, {"k": False}, {"k": "5"}, {"k": 0}, {"k": 49}, {"k": -1}, {"k": 1.5},
+    {"k": 2.0}, {"k": None}, {"k": [3]},
+    {"exclude": ["p1"], "k": 49},
+    {"exclude": 7, "k": 3},
+])
+def test_pick_rejects_bad_exclude_and_bad_k_with_400(store, client, extra):
+    resp = post(client, "/api/pick", {"song_id": 1, **extra})
+    assert resp.status_code == 400
+    error = resp.get_json()["error"]
+    assert isinstance(error, str) and ("exclude" in error or "k " in error)
+
+
+def test_pick_with_a_bad_exclude_does_not_reach_the_matcher(store, tmp_path, music_root,
+                                                            monkeypatch):
+    def boom(*a, **kw):
+        raise AssertionError("pick_song must not be called")
+
+    monkeypatch.setattr(web, "pick_song", boom)
+    app = build_app(tmp_path, music_root, testing=False)
+    assert post(app.test_client(), "/api/pick",
+                {"song_id": 1, "exclude": [1]}).status_code == 400
+
+
+def test_pick_default_k_is_24(store, tmp_path, music_root):
+    source = FakePhotoSource([hit(f"p{i}", 0.9 - 0.01 * i) for i in range(40)])
+    app = build_app(tmp_path, music_root, source=source)
+    assert len(pick_ids(app.test_client(), {"song_id": 1})) == 24
+    assert len(pick_ids(app.test_client(), {"song_id": 1, "k": 48})) == 40
+    assert len(pick_ids(app.test_client(), {"song_id": 1, "k": 5})) == 5
+
+
+def test_pick_honours_hides_and_votes_logged_through_the_api(store, tmp_path, music_root):
+    client = five_photo_app(tmp_path, music_root).test_client()
+
+    post(client, "/api/log", {"song_id": 2, "event": "hide", "photo_id": "p1"})
+    assert pick_ids(client, {"song_id": 1})[0] == "p2"  # hidden under song 2, gone for song 1
+    assert "p1" not in pick_ids(client, {"song_id": 3, "k": 48})
+
+    post(client, "/api/log", {"song_id": 1, "event": "unhide", "photo_id": "p1"})
+    assert pick_ids(client, {"song_id": 3})[0] == "p1"
+
+    post(client, "/api/log", {"song_id": 1, "event": "thumb_down", "photo_id": "p2"})
+    assert "p2" not in pick_ids(client, {"song_id": 1})
+    assert "p2" in pick_ids(client, {"song_id": 3})  # a thumb down belongs to one song
+
+    post(client, "/api/log", {"song_id": 1, "event": "thumb_up", "photo_id": "p5"})
+    assert pick_ids(client, {"song_id": 1})[0] == "p5"  # liked: first next time
+    assert pick_ids(client, {"song_id": 3})[0] == "p1"
+
+
 def test_programming_errors_are_not_swallowed_or_leaked(store, tmp_path, music_root, monkeypatch):
     def boom(*a, **kw):
         raise RuntimeError(f"secret detail {music_root}")
@@ -459,6 +560,15 @@ def test_log_records_event(store, client):
     post(client, "/api/log", {"song_id": 2, "event": "play"})
     rows = store.execute("SELECT song_id, event, photo_id FROM listen_log ORDER BY id").fetchall()
     assert rows == [(1, "thumb_up", "p1"), (2, "play", None)]
+
+
+def test_log_accepts_hide_and_unhide(store, client):
+    for event in ("hide", "unhide"):
+        resp = post(client, "/api/log", {"song_id": 1, "event": event, "photo_id": "p1"})
+        assert resp.status_code == 200
+        assert resp.get_json() == {"ok": True}
+    rows = store.execute("SELECT song_id, event, photo_id FROM listen_log ORDER BY id").fetchall()
+    assert rows == [(1, "hide", "p1"), (1, "unhide", "p1")]
 
 
 def test_log_rejects_unknown_event_with_400(store, client):

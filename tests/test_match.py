@@ -301,10 +301,10 @@ def test_source_is_asked_for_four_times_k():
     assert source.calls == [(VEC, 20)]
 
 
-def test_default_k_is_twelve_and_requests_48():
+def test_default_k_is_24_and_requests_96():
     source = RecordingSource([hit("a", 0.9)])
     match_song(VEC, tags(), 1990, source)
-    assert source.calls[0][1] == 48
+    assert source.calls[0][1] == 96
 
 
 def test_result_is_at_most_k_and_best_scores_first():
@@ -367,7 +367,102 @@ def test_matcher_never_returns_empty_when_source_has_a_photo():
     assert result[0].reason
 
 
+# --- skip and prefer ---------------------------------------------------------
+
+def test_skip_drops_candidates_and_pool_grows_by_len_skip():
+    source = RecordingSource([hit("a", 0.9), hit("b", 0.8), hit("c", 0.7), hit("d", 0.6)])
+    result = match_song(VEC, tags(), None, source, k=2, weights=NO_DRIFT,
+                        skip=frozenset({"a", "b"}))
+    assert source.calls == [(VEC, 2 * 4 + 2)]  # k * POOL_FACTOR + len(skip)
+    assert [m.photo.photo_id for m in result] == ["c", "d"]
+
+
+def test_skip_of_an_id_the_source_never_returns_still_widens_the_pool():
+    source = RecordingSource([hit("a", 0.9)])
+    result = match_song(VEC, tags(), None, source, k=3, skip=frozenset({"gone"}))
+    assert source.calls == [(VEC, 3 * 4 + 1)]
+    assert [m.photo.photo_id for m in result] == ["a"]
+
+
+def test_confidence_is_judged_on_the_candidates_that_remain():
+    # The skipped best hit (0.9) would make the song "high"; what is left (0.2) is "low".
+    source = FakePhotoSource([hit("gone", 0.9), hit("weak", 0.2)])
+    result = match_song(VEC, tags(tier=1), None, source, skip=frozenset({"gone"}))
+    assert [m.photo.photo_id for m in result] == ["weak"]
+    assert result[0].confidence == "low"
+
+
+def test_all_candidates_skipped_returns_empty():
+    source = RecordingSource([hit("a", 0.9), hit("b", 0.8)])
+    assert match_song(VEC, tags(), None, source, skip=frozenset({"a", "b"})) == []
+
+
+def test_prefer_ranks_liked_first_even_with_lower_similarity():
+    hits = [hit("best", 0.95, year=1985), hit("good", 0.9, year=1985), hit("liked", 0.3, year=1950)]
+    result = match_song(VEC, tags(), 1985, FakePhotoSource(hits), rng=random.Random(5),
+                        prefer=frozenset({"liked"}))
+    assert [m.photo.photo_id for m in result] == ["liked", "best", "good"]
+    assert score_of(result, "liked") >= 1.0 + 0.3  # the liked weight is added to the score
+
+
+def test_prefer_adds_exactly_the_liked_weight_to_the_score():
+    source = FakePhotoSource([hit("a", 0.5)])
+    plain = match_song(VEC, tags(), None, source, weights=NO_DRIFT)
+    liked = match_song(VEC, tags(), None, source, weights=NO_DRIFT, prefer=frozenset({"a"}))
+    assert liked[0].score == pytest.approx(plain[0].score + 1.0)
+    heavy = Weights(drift=0.0, liked=2.5)
+    assert match_song(VEC, tags(), None, source, weights=heavy,
+                      prefer=frozenset({"a"}))[0].score == pytest.approx(0.5 + 2.5)
+
+
+def test_prefer_does_not_change_the_drift_draws():
+    hits = [hit("a", 0.8), hit("b", 0.7)]
+    plain = match_song(VEC, tags(), None, FakePhotoSource(hits), rng=random.Random(3))
+    liked = match_song(VEC, tags(), None, FakePhotoSource(hits), rng=random.Random(3),
+                       prefer=frozenset({"b"}))
+    assert score_of(liked, "a") == score_of(plain, "a")
+    assert score_of(liked, "b") == pytest.approx(score_of(plain, "b") + 1.0)
+
+
+def test_a_skipped_photo_is_dropped_even_when_it_is_also_preferred():
+    source = FakePhotoSource([hit("a", 0.9), hit("b", 0.5)])
+    result = match_song(VEC, tags(), None, source, skip=frozenset({"a"}),
+                        prefer=frozenset({"a"}))
+    assert [m.photo.photo_id for m in result] == ["b"]
+
+
+def test_skip_and_prefer_default_to_nothing():
+    hits = [hit("a", 0.9), hit("b", 0.8)]
+    plain = match_song(VEC, tags(), None, FakePhotoSource(hits), weights=NO_DRIFT)
+    explicit = match_song(VEC, tags(), None, FakePhotoSource(hits), weights=NO_DRIFT,
+                          skip=frozenset(), prefer=frozenset())
+    assert [(m.photo.photo_id, m.score) for m in plain] == [
+        (m.photo.photo_id, m.score) for m in explicit]
+
+
+def test_pool_is_capped_at_2000():
+    source = RecordingSource([hit("a", 0.9)])
+    match_song(VEC, tags(), None, source, k=48, skip=frozenset(str(i) for i in range(1000)))
+    assert source.calls == [(VEC, 1192)]  # 48 * 4 + 1000: under the cap
+    source.calls.clear()
+    match_song(VEC, tags(), None, source, k=48, skip=frozenset(str(i) for i in range(2000)))
+    assert source.calls == [(VEC, 2000)]  # 48 * 4 + 2000 is capped
+    source.calls.clear()
+    match_song(VEC, tags(), None, source, k=1000)
+    assert source.calls == [(VEC, 2000)]  # 1000 * 4 is capped too
+
+
 # --- Weights ---------------------------------------------------------------
+
+def test_liked_weight_is_validated_and_defaults_to_one():
+    assert Weights().liked == 1.0
+    assert Weights.from_dict({}).liked == 1.0
+    assert Weights.from_dict({"liked": 2}).liked == 2.0
+    assert Weights.from_dict({"liked": 0}).liked == 0.0
+    for bad in (-0.1, "1", None, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            Weights.from_dict({"liked": bad})
+
 
 def test_weights_defaults():
     w = Weights()

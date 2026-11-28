@@ -14,10 +14,12 @@ from jukebox.service import (
     EMBED_DOWN_NOTE,
     EMBED_MODEL_CHANGED_NOTE,
     NO_MATCHES_NOTE,
+    NO_MORE_NOTE,
     PHOTO_DOWN_NOTE,
     TAGS_APPROXIMATE_NOTE,
     PickResult,
     UnknownSong,
+    feedback_for_song,
     list_favourites,
     pick_song,
     record_event,
@@ -125,7 +127,14 @@ def test_record_event_rejects_unknown_song(store):
 
 
 def test_events_are_the_agreed_set():
-    assert EVENTS == ("play", "star", "skip", "thumb_up", "thumb_down")
+    assert EVENTS == ("play", "star", "skip", "thumb_up", "thumb_down", "hide", "unhide")
+
+
+def test_record_event_accepts_hide_and_unhide(store):
+    record_event(store, 1, "hide", photo_id="p1")
+    record_event(store, 1, "unhide", photo_id="p1")
+    rows = store.execute("SELECT song_id, event, photo_id FROM listen_log ORDER BY id").fetchall()
+    assert rows == [(1, "hide", "p1"), (1, "unhide", "p1")]
 
 
 def test_record_event_stores_row_with_iso_timestamp(store):
@@ -147,6 +156,103 @@ def test_record_event_is_committed(store, tmp_path):
         assert other.execute("SELECT COUNT(*) FROM listen_log").fetchone()[0] == 1
     finally:
         other.close()
+
+
+# ---- feedback_for_song -----------------------------------------------------
+
+def test_feedback_with_no_events_is_empty(store):
+    assert feedback_for_song(store, 1) == (set(), set())
+    # Events that say nothing about a photo change nothing either.
+    record_event(store, 1, "play")
+    record_event(store, 1, "star")
+    record_event(store, 1, "skip")
+    record_event(store, 1, "thumb_up")  # no photo id
+    record_event(store, 1, "hide")  # no photo id
+    assert feedback_for_song(store, 1) == (set(), set())
+
+
+def test_hide_is_global_and_latest_event_wins(store):
+    record_event(store, 1, "hide", "p1")
+    record_event(store, 1, "hide", "p2")
+    # Hidden under song 1, so skipped for every song.
+    assert feedback_for_song(store, 1)[0] == {"p1", "p2"}
+    assert feedback_for_song(store, 2)[0] == {"p1", "p2"}
+    assert feedback_for_song(store, 3)[0] == {"p1", "p2"}
+
+    # An unhide, logged under another song, puts that one photo back for every song.
+    record_event(store, 2, "unhide", "p1")
+    assert feedback_for_song(store, 1)[0] == {"p2"}
+    assert feedback_for_song(store, 2)[0] == {"p2"}
+    assert feedback_for_song(store, 3)[0] == {"p2"}
+
+    # A later hide excludes it again, and a second unhide in the other order does not stick.
+    record_event(store, 3, "hide", "p1")
+    assert feedback_for_song(store, 2)[0] == {"p1", "p2"}
+    record_event(store, 1, "unhide", "p2")
+    record_event(store, 1, "hide", "p2")
+    record_event(store, 1, "unhide", "p2")
+    assert feedback_for_song(store, 4)[0] == {"p1"}
+    assert feedback_for_song(store, 1)[1] == set()  # a hide is not a preference
+
+
+def test_thumb_down_is_per_song_and_latest_vote_wins(store):
+    record_event(store, 1, "thumb_down", "p1")
+    assert feedback_for_song(store, 1) == ({"p1"}, set())
+    assert feedback_for_song(store, 2) == (set(), set())  # another song is not affected
+
+    record_event(store, 1, "thumb_up", "p1")  # changed their mind
+    assert feedback_for_song(store, 1) == (set(), {"p1"})
+
+    record_event(store, 1, "thumb_down", "p1")  # and back again
+    assert feedback_for_song(store, 1) == ({"p1"}, set())
+
+    # A vote on another song, even a later one, does not touch song 1's vote.
+    record_event(store, 2, "thumb_up", "p1")
+    assert feedback_for_song(store, 1) == ({"p1"}, set())
+    assert feedback_for_song(store, 2) == (set(), {"p1"})
+
+
+def test_thumb_up_marks_liked_and_a_later_down_removes_it(store):
+    record_event(store, 1, "thumb_up", "p1")
+    record_event(store, 1, "thumb_up", "p2")
+    assert feedback_for_song(store, 1) == (set(), {"p1", "p2"})
+    assert feedback_for_song(store, 2) == (set(), set())
+
+    record_event(store, 1, "thumb_down", "p1")
+    skip, prefer = feedback_for_song(store, 1)
+    assert prefer == {"p2"}
+    assert skip == {"p1"}  # down means skipped for this song, not merely unliked
+
+
+def test_hide_beats_a_thumb_up_and_votes_survive_an_unhide(store):
+    record_event(store, 1, "thumb_up", "p1")
+    record_event(store, 1, "hide", "p1")
+    assert "p1" in feedback_for_song(store, 1)[0]  # hidden wins over liked
+    record_event(store, 1, "unhide", "p1")
+    assert feedback_for_song(store, 1) == (set(), {"p1"})  # the like was never undone
+
+
+def test_feedback_reads_photo_ids_as_strings_and_ignores_other_events(store):
+    record_event(store, 1, "hide", 42)  # record_event stores str(photo_id)
+    record_event(store, 1, "play", "p9")
+    record_event(store, 1, "skip", "p8")
+    record_event(store, 1, "star", "p7")
+    assert feedback_for_song(store, 2) == ({"42"}, set())
+
+
+def test_feedback_is_one_query_however_many_photos(store):
+    for i in range(50):
+        record_event(store, 1, "hide", f"h{i}")
+        record_event(store, 1, "thumb_down", f"d{i}")
+        record_event(store, 1, "thumb_up", f"u{i}")
+    seen = []
+    store.set_trace_callback(seen.append)
+    try:
+        skip, prefer = feedback_for_song(store, 1)
+    finally:
+        store.set_trace_callback(None)
+    assert len(skip) == 100 and len(prefer) == 50
+    assert len([sql for sql in seen if "listen_log" in sql]) == 1
 
 
 # ---- search_songs ----------------------------------------------------------
@@ -626,7 +732,8 @@ def test_pick_keeps_a_vector_made_by_the_current_model(store):
 
 
 def test_notes_carry_no_url_host_or_driver_text():
-    for note in (EMBED_DOWN_NOTE, EMBED_MODEL_CHANGED_NOTE, PHOTO_DOWN_NOTE, NO_MATCHES_NOTE, TAGS_APPROXIMATE_NOTE):
+    for note in (EMBED_DOWN_NOTE, EMBED_MODEL_CHANGED_NOTE, PHOTO_DOWN_NOTE, NO_MATCHES_NOTE,
+                 NO_MORE_NOTE, TAGS_APPROXIMATE_NOTE):
         assert "://" not in note and "psycopg" not in note.lower()
 
 
@@ -661,3 +768,93 @@ def test_pick_passes_release_year_and_album_to_the_matcher(store):
     assert pick(store, 2, source=src, weights=w).matches[0].score > 0.9
     # Song 3: no release year: no era bonus.
     assert pick(store, 3, source=src, weights=w).matches[0].score == pytest.approx(0.0)
+
+
+# ---- feedback in pick_song --------------------------------------------------
+
+def ids(result):
+    return [m.photo.photo_id for m in result.matches]
+
+
+def test_no_more_note_wording():
+    assert NO_MORE_NOTE == "No more photos for this song."
+
+
+def test_pick_song_default_k_is_24(store):
+    source = RecordingSource([hit(f"p{i}", sim=0.9 - i * 0.01) for i in range(40)])
+    result = pick(store, source=source)
+    assert len(result.matches) == 24
+    assert source.requested == [24 * 4]
+
+
+def test_pick_song_skips_excluded_and_passes_exclude_through(store):
+    source = RecordingSource([hit(f"p{i}", sim=0.9 - i * 0.1) for i in range(4)])
+    result = pick(store, source=source, exclude=["p0", "p2"])
+    assert ids(result) == ["p1", "p3"]
+    assert result.note is None
+    assert source.requested == [24 * 4 + 2]  # the pool grows by what is excluded
+
+    # Any iterable works, and duplicates count once.
+    source.requested.clear()
+    result = pick(store, source=source, exclude=(x for x in ["p0", "p0", "p1"]))
+    assert ids(result) == ["p2", "p3"]
+    assert source.requested == [24 * 4 + 2]
+
+
+def test_pick_song_applies_logged_feedback_with_the_callers_exclude(store):
+    source = RecordingSource([hit(f"p{i}", sim=0.9 - i * 0.1) for i in range(6)])
+    record_event(store, 2, "hide", "p0")          # hidden under another song: global
+    record_event(store, 1, "thumb_down", "p1")    # this song only
+    record_event(store, 2, "thumb_down", "p2")    # another song's vote: does not apply
+    result = pick(store, 1, source=source, exclude=["p3"])
+    assert ids(result) == ["p2", "p4", "p5"]
+    assert source.requested == [24 * 4 + 3]
+    # The same photo is still allowed for the song that did not vote it down.
+    assert "p1" in ids(pick(store, 2, source=source))
+
+
+def test_pick_song_ranks_a_liked_photo_first(store):
+    source = FakePhotoSource([hit("p0", sim=0.9), hit("p1", sim=0.8), hit("p2", sim=0.2)])
+    w = Weights(era=0.0, drift=0.0)
+    assert ids(pick(store, 1, source=source, weights=w)) == ["p0", "p1", "p2"]
+    record_event(store, 1, "thumb_up", "p2")
+    result = pick(store, 1, source=source, weights=w)
+    assert ids(result) == ["p2", "p0", "p1"]
+    assert result.matches[0].score == pytest.approx(0.2 + 1.0)
+    # Liked for song 1 only.
+    assert ids(pick(store, 2, source=source, weights=w)) == ["p0", "p1", "p2"]
+
+
+def test_pick_song_says_no_more_photos_when_exclude_leaves_nothing(store):
+    result = pick(store, source=photos(2), exclude=["p0", "p1"])
+    assert result.matches == []
+    assert result.note == NO_MORE_NOTE
+    assert result.tier is not None and result.song["song_id"] == 1
+
+
+def test_pick_song_keeps_its_other_notes_when_exclude_is_given(store):
+    down = RaisingSource(PhotoSourceUnavailable("down"))
+    assert pick(store, source=down, exclude=["p0"]).note == PHOTO_DOWN_NOTE
+    # Song 2 has no stored vector yet, so a down embedder is what stops it.
+    result = pick(store, 2, emb=FakeEmb(down=True), exclude=["p0"])
+    assert result.matches == [] and result.note == EMBED_DOWN_NOTE
+
+
+def test_pick_song_without_exclude_keeps_the_no_matches_note(store):
+    assert pick(store, source=FakePhotoSource([])).note == NO_MATCHES_NOTE
+    assert pick(store, source=FakePhotoSource([]), exclude=[]).note == NO_MATCHES_NOTE
+    # Everything hidden by earlier feedback, nothing passed in: still the old note.
+    record_event(store, 1, "hide", "p0")
+    result = pick(store, source=FakePhotoSource([hit("p0")]))
+    assert result.matches == [] and result.note == NO_MATCHES_NOTE
+
+
+def test_pick_song_with_a_transient_tag_note_still_reports_it_with_exclude(store):
+    result = pick(store, gen=FakeGen(down=True), exclude=["p0"])
+    assert ids(result) == ["p1", "p2"]
+    assert result.note == TAGS_APPROXIMATE_NOTE
+
+
+def test_pick_song_rejects_a_bare_string_exclude(store):
+    with pytest.raises(ValueError):
+        pick(store, exclude="p0")  # it would be read as the ids "p" and "0"

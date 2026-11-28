@@ -7,17 +7,18 @@ embedder) and listen_log rows. This module never logs or prints.
 
 import random
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from jukebox.embed import DimensionMismatch, embed_song, song_text
 from jukebox.llm import EmbedClient, GenerateClient, ModelUnavailable, UnusableReply, validate_vector
-from jukebox.match import Match, Weights, match_song
+from jukebox.match import DEFAULT_K, Match, Weights, match_song
 from jukebox.photos import PhotoSource, PhotoSourceUnavailable
 from jukebox.store import blob_to_vector, tags_for
 from jukebox.tagger import ensure_tags, load_song, lyrics_text
 
-EVENTS = ("play", "star", "skip", "thumb_up", "thumb_down")
+EVENTS = ("play", "star", "skip", "thumb_up", "thumb_down", "hide", "unhide")
 MIN_LIMIT, MAX_LIMIT = 1, 100
 MAX_FAVOURITES_LIMIT = 200
 MAX_OFFSET = 2 ** 63 - 1  # SQLite integers are signed 64-bit
@@ -30,6 +31,7 @@ EMBED_MODEL_CHANGED_NOTE = (
 )
 PHOTO_DOWN_NOTE = "The photo database is unavailable."
 NO_MATCHES_NOTE = "No photos matched this song."
+NO_MORE_NOTE = "No more photos for this song."
 TAGS_APPROXIMATE_NOTE = "Tags are approximate because the language model was unavailable."
 
 
@@ -58,6 +60,37 @@ def record_event(conn: sqlite3.Connection, song_id: int, event: str,
             "INSERT INTO listen_log (at, song_id, event, photo_id) VALUES (?, ?, ?, ?)",
             (at, song_id, event, None if photo_id is None else str(photo_id)),
         )
+
+
+def feedback_for_song(conn: sqlite3.Connection, song_id: int) -> tuple[set[str], set[str]]:
+    """The photo ids to skip and to prefer when picking `song_id`, as (skip, prefer).
+
+    Built from listen_log in one query, replayed in id order so the latest event wins:
+    - skip: every photo whose latest hide/unhide (under any song) is `hide`, plus every
+      photo whose latest thumb_up/thumb_down under this song is `thumb_down`.
+    - prefer: every photo whose latest thumb_up/thumb_down under this song is `thumb_up`.
+    A photo can be in both (liked, then hidden); skipping wins in the matcher.
+    Rows without a photo id say nothing about a photo and are ignored.
+    """
+    rows = conn.execute(
+        "SELECT event, photo_id FROM listen_log "
+        "WHERE photo_id IS NOT NULL "
+        "  AND (event IN ('hide', 'unhide') "
+        "       OR (song_id = ? AND event IN ('thumb_up', 'thumb_down'))) "
+        "ORDER BY id",
+        (song_id,),
+    )
+    hidden: dict[str, bool] = {}  # photo id -> latest hide/unhide says hidden
+    liked: dict[str, bool] = {}  # photo id -> latest thumb for this song is an up
+    for event, photo_id in rows:
+        if event in ("hide", "unhide"):
+            hidden[photo_id] = event == "hide"
+        else:
+            liked[photo_id] = event == "thumb_up"
+    skip = {pid for pid, is_hidden in hidden.items() if is_hidden}
+    skip |= {pid for pid, is_liked in liked.items() if not is_liked}
+    prefer = {pid for pid, is_liked in liked.items() if is_liked}
+    return skip, prefer
 
 
 def _like_pattern(text: str) -> str:
@@ -188,12 +221,20 @@ def _song_vector(conn, song_id, song, tags, emb: EmbedClient, transient: bool) -
 
 def pick_song(conn: sqlite3.Connection, song_id: int, *, gen: GenerateClient,
               emb: EmbedClient, source: PhotoSource, weights: Weights = Weights(),
-              k: int = 12, rng: random.Random | None = None) -> PickResult:
+              k: int = DEFAULT_K, rng: random.Random | None = None,
+              exclude: Iterable[str] = ()) -> PickResult:
     """Tag and embed the song if needed, then match it to photos.
+
+    Photos the viewer hid or thumbed down are never returned, and photos they
+    thumbed up for this song rank first (see feedback_for_song). `exclude` adds
+    photo ids to skip, for example those already shown; when it was given and
+    nothing is left, the note is NO_MORE_NOTE.
 
     Outages never raise: they come back as an empty match list and a note.
     Unknown songs raise UnknownSong; any other error is a bug and propagates.
     """
+    if isinstance(exclude, (str, bytes)):  # a bare string would be split into letters
+        raise ValueError("exclude must be a collection of photo ids")
     try:
         song = load_song(conn, song_id)
     except KeyError:
@@ -211,11 +252,15 @@ def pick_song(conn: sqlite3.Connection, song_id: int, *, gen: GenerateClient,
         return PickResult(summary, tier, [], EMBED_DOWN_NOTE)
     except DimensionMismatch:  # only embed_song raises it; the transient path stores nothing
         return PickResult(summary, tier, [], EMBED_MODEL_CHANGED_NOTE)
+    skip, prefer = feedback_for_song(conn, song_id)
+    excluded = set(exclude)
+    skip |= excluded
     try:
         matches = match_song(vector, tags, song["release_year"], source,
-                             album=song["album"], weights=weights, k=k, rng=rng)
+                             album=song["album"], weights=weights, k=k, rng=rng,
+                             skip=frozenset(skip), prefer=frozenset(prefer))
     except PhotoSourceUnavailable:
         return PickResult(summary, tier, [], PHOTO_DOWN_NOTE)
     if not matches:
-        return PickResult(summary, tier, [], NO_MATCHES_NOTE)
+        return PickResult(summary, tier, [], NO_MORE_NOTE if excluded else NO_MATCHES_NOTE)
     return PickResult(summary, tier, matches, TAGS_APPROXIMATE_NOTE if transient else None)

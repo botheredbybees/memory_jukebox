@@ -16,7 +16,7 @@ from flask import Blueprint, jsonify, render_template, request, send_file
 
 import music_ingest
 from jukebox.llm import EmbedClient, GenerateClient
-from jukebox.match import Weights
+from jukebox.match import DEFAULT_K, Weights
 from jukebox.photos import PhotoSource
 from jukebox.service import (UnknownSong, list_favourites, pick_song, record_event,
                              search_songs)
@@ -26,6 +26,8 @@ DEFAULT_LIMIT = 20
 FAVOURITES_LIMIT = 50
 MAX_ID = 2 ** 63 - 1  # SQLite integers are signed 64-bit
 MAX_PHOTO_ID_LEN = 200
+MAX_EXCLUDE = 1000  # photo ids a pick may be told to skip
+MAX_K = 48  # photos in one pick
 AUDIO_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4"}  # the rest come from mimetypes
 
 
@@ -134,13 +136,22 @@ def make_blueprint(*, db_path: Path, music_root: Path, gen: GenerateClient, emb:
 
     @bp.post("/api/pick")
     def pick():
-        _, song_id, err = song_request()
+        body, song_id, err = song_request()
         if err:
             return err
+        exclude = body.get("exclude")  # absent or null: skip nothing extra
+        if exclude is None:
+            exclude = []
+        elif (not isinstance(exclude, list) or len(exclude) > MAX_EXCLUDE
+              or not all(isinstance(x, str) and len(x) <= MAX_PHOTO_ID_LEN for x in exclude)):
+            return _error(f"exclude must be a list of at most {MAX_EXCLUDE} short strings", 400)
+        k = body.get("k", DEFAULT_K)  # present but null is an error, not a default
+        if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= MAX_K:
+            return _error(f"k must be an integer from 1 to {MAX_K}", 400)
         with db() as conn:
             try:
                 result = pick_song(conn, song_id, gen=gen, emb=emb, source=source,
-                                   weights=weights)
+                                   weights=weights, k=k, exclude=exclude)
             except UnknownSong:
                 return _error("unknown song", 404)
         matches = []

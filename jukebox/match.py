@@ -29,6 +29,8 @@ MAX_REASON_WORDS = 5
 FALLBACK_REASON = "similar mood"
 MIN_REASON_WORD_LENGTH = 3
 POOL_FACTOR = 4  # candidates requested per match returned
+MAX_POOL = 2000  # most candidates ever requested from the photo source
+DEFAULT_K = 24  # photos in a pick
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,7 @@ class Weights:
     similarity: float = 1.0
     era: float = 0.15
     drift: float = 0.05
+    liked: float = 1.0  # added to a photo the viewer gave a thumbs up for this song
 
     @classmethod
     def from_dict(cls, d: dict) -> "Weights":
@@ -176,15 +179,25 @@ def match_song(
     *,
     album: str | None = None,
     weights: Weights = Weights(),
-    k: int = 12,
+    k: int = DEFAULT_K,
     rng: random.Random | None = None,
     low_similarity: float = 0.5,
+    skip: frozenset[str] = frozenset(),
+    prefer: frozenset[str] = frozenset(),
 ) -> list[Match]:
     """Return up to k photos for a song, best score first; [] if the source has none.
 
     score = weights.similarity * similarity
           + weights.era * max(0, 1 - |photo_year - song_year| / 30)
           + weights.drift * rng.random()   (one draw per candidate, in candidate order)
+          + weights.liked                  (only for a photo id in `prefer`)
+
+    `skip` holds photo ids that must never be returned (hidden, thumbed down, or
+    already shown). The source is asked for k * POOL_FACTOR + len(skip) candidates
+    (at most MAX_POOL) so skipping some still leaves enough, and skipped ones are
+    dropped before anything else: they take no drift draw and no part in the
+    confidence. `prefer` holds photo ids the viewer liked; the default `liked`
+    weight lifts them above every unliked candidate.
 
     The era bonus is 0 when song_year is None, when the photo has no usable
     year, or for a probable compilation (see COMPILATION_ALBUM).
@@ -203,7 +216,9 @@ def match_song(
     vector = validate_vector(song_vector)
     rng = rng or random.Random()
 
-    candidates = source.nearest(vector, k * POOL_FACTOR)
+    candidates = source.nearest(vector, min(k * POOL_FACTOR + len(skip), MAX_POOL))
+    if skip:
+        candidates = [c for c in candidates if c.photo_id not in skip]
     if not candidates:
         return []
 
@@ -223,6 +238,8 @@ def match_song(
         if use_era and photo_year is not None:
             score += weights.era * max(0.0, 1 - abs(photo_year - song_year) / ERA_SPAN_YEARS)
         score += weights.drift * rng.random()
+        if photo.photo_id in prefer:
+            score += weights.liked
         matches.append(Match(photo, score, _reason(words, photo), confidence))
     matches.sort(key=lambda m: m.score, reverse=True)  # stable
     return matches[:k]
