@@ -19,8 +19,11 @@ and the page must honour it at once and next time.
   shown or hidden. A first pick returns 24 photos instead of 12.
 - Non-goal: no change to the photo database. It stays read-only. Corrections to a photo's description
   or embedding are a separate piece of work (JUKEBOX-005); hiding is the jukebox's own remedy.
-- Non-goal: no "edit in Immich" link in this change. Edits made in Immich do not reach the database
-  the jukebox reads, so the link would suggest something that does not happen.
+- Goal: each photo carries an **Open in Immich** link when the host app supplies one, opening the photo's
+  Immich page in a new tab so its description and tags can be edited there. Edits made in Immich do not
+  reach the database the jukebox reads (JUKEBOX-005), so the link is for viewing and for the owner's
+  memoir notes, not a fix for a caption; the hide button is the remedy for a bad caption. The jukebox
+  does not know about Immich: it only shows a URL the host gives it.
 - Anti-goal: a hidden photo must never come back by another route (a later pick, More photos, another song,
   a restart of the app). A thumbs-down photo must never come back for the same song.
 
@@ -57,6 +60,15 @@ Rules:
    logs `unhide`. More photos sends every photo id shown so far for this song as `exclude` and appends
    the result; when it returns nothing it says so and disables itself until another song is picked.
    Late replies for a song that is no longer current are ignored, as the page already does for picks.
+
+7. **Edit link.** `make_blueprint` gains an optional `edit_url: Callable[[str], str | None] | None = None`
+   (the host's function from a photo's `rel_path` to a URL). Each match in the pick JSON gains
+   `"edit_url"` (a string or null). A host function that raises, or a photo with no `rel_path`, gives null for
+   that photo; the photo is still shown. The page shows the link only when it is not null. The host in
+   the photo app builds the URL on its own side and does the Immich lookup when the link is clicked,
+   so a pick makes no Immich call.
+8. **Logging safety.** `POST /api/log` answers 400 for `hide`, `unhide`, `thumb_up` and `thumb_down` without a
+   `photo_id`, so a page bug cannot silently drop a "never show again".
 
 ## What is left to the builder
 
