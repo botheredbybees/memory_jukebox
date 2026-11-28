@@ -81,3 +81,22 @@
 - [ ] **Step 3: Implement** per the Interfaces block. Keep `jukebox.js` within the 450-line cap.
 - [ ] **Step 4: Run the full suite and `node --check jukebox/static/jukebox.js`; expect PASS.** State in the report that the page needs a real-browser check.
 - [ ] **Step 5: Commit** `feat: open in Immich link on each photo (JUKEBOX-004)`.
+
+---
+
+### Task 4: One hit per photo
+
+**Files:**
+- Modify: `jukebox/match.py`
+- Test: `tests/test_match.py`
+
+**Interfaces:**
+- Consumes: `match_song(...)` from Task 1 (candidates come from `source.nearest(...)`, which returns one hit per photo *chunk*).
+- Produces: `match_song` keeps one candidate per `photo_id`, the one with the highest `similarity` (ties keep the earlier candidate), applied after the `skip` filter and before confidence, scoring and the drift draws. Candidate order among the survivors is unchanged, so with no duplicate photo ids the output (including the drift draws) is identical to before. Reason: a photo whose text exceeds the chunk size (2000 characters, for example after a long note is added to it in the photo database) has two chunks, and the nearest-chunk query would return that photo twice.
+
+- [ ] **Step 1: Write failing tests** in `tests/test_match.py`: `test_duplicate_photo_ids_keep_the_best_similarity_hit` (two hits, same id, 0.6 and 0.8 gives one match scored from 0.8), `test_duplicate_tie_keeps_the_earlier_candidate`, `test_dedupe_runs_after_skip_and_before_confidence` (a skipped duplicate does not resurrect; the low-confidence check uses the surviving candidates), `test_no_duplicates_gives_identical_output_and_draws` (same seed, same results as a run without the change; compare against the stored expectation from an existing test).
+- [ ] **Step 2: Run them; expect FAIL.**
+- [ ] **Step 3: Implement** in `match_song`.
+- [ ] **Step 4: Run the full suite; expect PASS.**
+- [ ] **Step 5: Commit** `feat: show each photo once even if it has several chunks (JUKEBOX-004)`.
+
