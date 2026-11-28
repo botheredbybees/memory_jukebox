@@ -6,6 +6,28 @@ This repository holds the **music metadata ingest** pipeline (`music_ingest.py`)
 
 ---
 
+## Scope and adapting
+
+This is a personal tool, built for one household around one set of tools. It works end to end there. It is not packaged to install elsewhere, so this section says what it assumes and where you would change it.
+
+**The generic parts.** The `jukebox/` package has no machine names or addresses in it; everything configurable comes from `JUKEBOX_*` settings (see `CLAUDE.md`, "Jukebox package").
+
+- **Tagging and embedding** talk to any Ollama-compatible server (`/api/generate` and `/api/embed`). The model names are settings; the embedding model defaults to `nomic-embed-text`.
+- **Matching and ranking** (`jukebox/match.py`) is pure Python with tests: no web, database or network code.
+- **Favourites, the listening log, and the hide and thumb feedback** live in the jukebox's own SQLite file.
+- **The page** is a Flask blueprint (`jukebox/web.py`) that a host app mounts. The host supplies `photo_url(rel_path)` and, optionally, `edit_url(rel_path)`.
+
+**Where it assumes the author's setup.** Two places, both isolated:
+
+1. **Where the photos come from.** `PgPhotoSource` (`jukebox/photos.py`) runs one query against a Postgres database with pgvector. It expects photos stored as documents (`source_type = 'photo'`) with the caption text in `content`, a keyword list in `metadata->'keywords'`, a relative file path in `metadata->>'rel_path'`, and one embedding per text chunk in a `document_chunks` table. The embeddings must come from the same model as the songs' (768 dimensions with `nomic-embed-text`), or the two cannot be compared. To use another store, write a class with one method, `nearest(vector, k) -> list[PhotoHit]`, and pass it to `make_blueprint`. `FakePhotoSource` in the same file shows the shape and is what the tests use.
+2. **How the music is read.** `music_ingest.py` reads Jellyfin `album.nfo` and `artist.nfo` files, LRC lyric files, and optionally a MediaMonkey database. A different layout needs a different reader that fills the same `songs` table. Its default Ollama host (`--ollama-host`) is the author's LAN address; pass your own.
+
+**What you would bring:** a music library (lyrics make the tags much better); photos with text descriptions and embeddings made by the same embedding model; an Ollama server with a text model for tagging; and a Flask app to host the page.
+
+**Not provided:** a way to caption and embed your photos (the author's photo pipeline is a separate project), a standalone server, or an installer. A standalone mode that indexes a folder of photos itself is an idea, not built.
+
+---
+
 ## What this component does
 
 `music_ingest.py` builds a standalone SQLite database (`music_index.db`) that describes your music collection in enough detail to drive the jukebox's photo-matching engine. It reads from four sources and progressively enriches what it knows:
@@ -121,8 +143,8 @@ The `significance_score` on each song is a derived value: `log(play_count + 1) �
 ## Related components
 
 - **`photo-dedupe`** — ingest, dedup, AI tagging, blur culling, and similar-scene culling for the photo archive. Independent development, same household, shared design philosophy.
-- **`match.py`** (planned) — the jukebox matching engine. Uses SQLite `ATTACH DATABASE` to join `music_index.db` and `ingest_index.db` at query time.
-- **`player/`** (planned) — the jukebox itself. Likely a single-file HTML app using `sql.js` for local database access, or a Raspberry Pi embedded variant with a physical interface.
+- **`jukebox/match.py`** — the matching engine. It matches by meaning (song tags and photo captions, both embedded) and does not join the two databases directly.
+- **The page** — a Flask blueprint (`jukebox/web.py`, with `static/` and `templates/`) that plays a song and shows its matched photos, mounted inside a host app (see "Scope and adapting").
 
 ---
 
