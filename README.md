@@ -6,6 +6,26 @@ This repository holds the **music metadata ingest** pipeline (`music_ingest.py`)
 
 ---
 
+## Background: the reminiscence bump
+
+The project rests on a few well-replicated findings from memory research. They explain why songs are the starting point and why the jukebox ranks and prioritises the way it does.
+
+- **The bump.** People remember more of their lives from roughly ages 10 to 30 than from earlier or later, and they rate those memories as more vivid and more important. The same period is also remembered best for general knowledge such as films and current events (Rubin, Rahhal, & Poon, 1998).
+- **Music carries the bump.** Older adults gave their highest emotion ratings to songs from their youth and remembered more about them (Schulkind, Hennis, & Rubin, 1999). In a large study with popular songs, about 30% of song presentations evoked an autobiographical memory, most songs evoked emotion (mostly positive), and nostalgia was the third most common feeling (Janata, Tomic, & Rakowski, 2007).
+- **The bump cascades.** Young adults show a bump for the music of their own youth and also for their parents' generation, which the authors link to the music heard at home in childhood (Krumhansl & Zupnick, 2013). In a household, songs can therefore matter across more than one generation.
+- **A caveat that shapes the design.** The same 1999 study found that the songs often failed to cue memories of specific events. Emotion and familiarity are more reliable than detailed recall. So the jukebox treats photos as cues to a feeling and to imagery, not as a way to retrieve particular events.
+
+**How the project uses this**
+
+- **Matching is by meaning, not by year.** Photos from a person's bump years often predate digital cameras (the author's own collection has very few from before 2000), so a match on dates would find almost nothing. Each song is tagged with imagery and themes (from its lyrics where there are any) and matched to photos by embedding similarity.
+- **Songs from the bump years are tagged first.** `PRIME_YEARS` in `jukebox/tagger.py` is a 20-year window, 1971 to 1991 by default, set for the author's own bump years. Change it for yours.
+- **A small era bonus in ranking.** Photos taken near a song's year get a modest bonus (`Weights.era`, over a 30-year span). It is switched off for compilation albums, whose release year says nothing about the era a song evokes.
+- **Favourites stand in for personal significance.** There is no play history to say which songs matter, so a favourites list (`favourites` commands in `CLAUDE.md`) can be built from folders of albums you chose.
+
+These are design choices informed by the research, not claims about outcomes; nothing here has been tested as an intervention.
+
+---
+
 ## Scope and adapting
 
 This is a personal tool, built for one household around one set of tools. It works end to end there. It is not packaged to install elsewhere, so this section says what it assumes and where you would change it.
@@ -154,8 +174,14 @@ Istvandity, L. (2017). Combining music and reminiscence therapy interventions fo
 
 Janata, P. (2009). The neural architecture of music-evoked autobiographical memories. *Cerebral Cortex, 19*(11), 2579–2594. https://doi.org/10.1093/cercor/bhp008
 
+Janata, P., Tomic, S. T., & Rakowski, S. K. (2007). Characterisation of music-evoked autobiographical memories. *Memory, 15*(8), 845–860. https://doi.org/10.1080/09658210701734593
+
 Krumhansl, C. L., & Zupnick, J. A. (2013). Cascading reminiscence bumps in popular music. *Psychological Science, 24*(10), 2057–2068. https://doi.org/10.1177/0956797613486486
 
 Lazar, A., Thompson, H., & Demiris, G. (2014). A systematic review of the use of technology for reminiscence therapy. *Health Education & Behavior, 41*(1_suppl), 51S–61S. https://doi.org/10.1177/1090198114537067
+
+Rubin, D. C., Rahhal, T. A., & Poon, L. W. (1998). Things learned in early adulthood are remembered best. *Memory & Cognition, 26*(1), 3–19. https://doi.org/10.3758/BF03211366
+
+Schulkind, M. D., Hennis, L. K., & Rubin, D. C. (1999). Music, emotion, and autobiographical memory: They're playing your song. *Memory & Cognition, 27*(6), 948–955. https://doi.org/10.3758/BF03201225
 
 Westerhof, G. J., & Bohlmeijer, E. T. (2014). Celebrating fifty years of research and applications in reminiscence and life review: State of the art and new directions. *Journal of Aging Studies, 29*, 107–114. https://doi.org/10.1016/j.jaging.2014.02.003
