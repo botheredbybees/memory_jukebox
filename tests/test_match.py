@@ -189,6 +189,80 @@ def test_reason_falls_back_when_song_has_no_tags():
     assert result[0].reason == ["similar mood"]
 
 
+# --- word-level reasons (JUKEBOX-003) ------------------------------------------
+
+def reason_for(song, photo_tags=(), desc=""):
+    source = FakePhotoSource([hit("a", 0.9, tags=photo_tags, desc=desc)])
+    return match_song(VEC, song, 1990, source)[0].reason
+
+
+def test_reason_names_shared_words_when_the_whole_tag_is_absent():
+    song = tags(imagery=["baby blankets", "baby shoes", "nursery"], themes=["anxiety"])
+    reason = reason_for(
+        song, ["baby", "newborn", "blanket"], "A newborn baby wrapped in a soft blanket."
+    )
+    assert reason == ["baby", "blanket"]
+
+
+def test_whole_tag_match_is_reported_whole_and_not_repeated_as_words():
+    reason = reason_for(
+        tags(imagery=["military uniforms"]), ["military uniforms"], "men in military uniforms"
+    )
+    assert reason == ["military uniforms"]
+
+
+def test_multi_word_tag_is_not_one_reason_across_two_photo_keywords():
+    reason = reason_for(tags(imagery=["old harbour"]), ["old", "harbour"])
+    assert "old harbour" not in reason
+    assert reason == ["old", "harbour"]
+
+
+def test_plural_folding_matches_either_direction_but_leaves_glass_and_bus_alone():
+    assert reason_for(tags(imagery=["glass house"]), ["glasses"]) == ["glass"]
+    assert reason_for(tags(imagery=["glasses"]), ["glass"]) == ["glass"]
+    assert reason_for(tags(imagery=["stories"]), ["story"]) == ["story"]
+    assert reason_for(tags(imagery=["movie night"]), ["movies"]) == ["movie"]
+    assert reason_for(tags(imagery=["old bus"]), ["bu"]) == ["similar mood"]
+    assert reason_for(tags(imagery=["bus stop"]), ["bu", "stops"]) == ["stop"]
+    assert reason_for(tags(imagery=["iris garden"]), ["iri"]) == ["similar mood"]
+    assert reason_for(tags(imagery=["iris garden"]), ["irises"]) == ["iris"]
+
+
+def test_stop_words_and_short_words_never_become_reasons():
+    song = tags(imagery=["the end of a day"])
+    reason = reason_for(song, ["the", "of", "a", "in", "end"], "the end of a day in it")
+    assert reason == ["the end of a day"]  # whole phrase is present, so it wins
+    reason = reason_for(song, ["the", "of", "a", "end"], "day")
+    assert reason == ["end", "day"]
+    assert reason_for(song, ["the", "of", "a", "in", "it"]) == ["similar mood"]
+
+
+def test_reason_order_follows_song_tag_order_and_is_capped_at_five():
+    song = tags(imagery=["red barn", "blue lake"], themes=["green hills", "grey sky", "gold sun"])
+    photo = ["sun", "sky", "hills", "lake", "barn", "red", "blue", "green", "grey", "gold"]
+    assert reason_for(song, photo) == ["red", "barn", "blue", "lake", "green"]
+
+
+def test_no_overlap_gives_the_fallback():
+    assert reason_for(tags(imagery=["red barn"]), ["lake"], "a quiet pier") == ["similar mood"]
+
+
+def test_empty_photo_text_or_no_song_tags_gives_the_fallback():
+    assert reason_for(tags(imagery=["red barn"])) == ["similar mood"]
+    assert reason_for(tags(), ["red", "barn"], "a red barn") == ["similar mood"]
+    assert reason_for(tags(imagery=["!!!", "  "]), ["red"]) == ["similar mood"]
+
+
+def test_reason_is_case_and_accent_insensitive():
+    assert reason_for(tags(imagery=["Caf\u00e9 table"]), ["CAFE", "Tables"]) == ["caf\u00e9", "table"]
+    assert reason_for(tags(imagery=["se\u00f1or hat"]), ["se\u00f1or"], "A SE\u00d1OR") == ["se\u00f1or"]
+
+
+def test_reason_has_no_duplicates():
+    song = tags(imagery=["baby shoes", "baby socks"], themes=["baby"])
+    assert reason_for(song, ["baby", "shoe", "sock"]) == ["baby", "shoe", "sock"]
+
+
 # --- confidence ------------------------------------------------------------
 
 @pytest.mark.parametrize("tier, best, expected", [

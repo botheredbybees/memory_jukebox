@@ -7,6 +7,8 @@ PhotoSource, so tests use FakePhotoSource and the service layer uses the real on
 import math
 import random
 import re
+import unicodedata
+from functools import lru_cache
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING
 
@@ -25,6 +27,7 @@ COMPILATION_AFTER_YEAR = 1990
 ERA_SPAN_YEARS = 30
 MAX_REASON_WORDS = 5
 FALLBACK_REASON = "similar mood"
+MIN_REASON_WORD_LENGTH = 3
 POOL_FACTOR = 4  # candidates requested per match returned
 
 
@@ -84,11 +87,85 @@ def _song_words(tags: "SongTags") -> list[str]:
     return list(seen)
 
 
+# Function words and generic filler that never make a useful reason on their own.
+STOP_WORDS = frozenset("""
+a an the and or but nor so yet of in on at to by for from with without into onto over under
+through about above below between among during before after up down out off near
+is are was were be been being am do does did has have had it its this that these those
+i me my we our us you your he him his she her they them their who whom what which when where
+how why not no all any some each every more most other such than too very can will just
+there here as if then also
+thing things something anything everything someone anyone everyone stuff kind lot
+""".split())
+
+_WORD = re.compile(r"\w+")
+_SIBILANT_ENDINGS = ("ss", "us", "is", "x", "z", "ch", "sh")
+_NO_PLURAL_ENDINGS = ("ss", "us", "is")
+
+
+def _tokens(text: str) -> list[str]:
+    return _WORD.findall(text.lower())
+
+
+def _plain(word: str) -> str:
+    """Lowercase with accents removed, so "Cafe" and "caf\u00e9" compare equal."""
+    decomposed = unicodedata.normalize("NFKD", word.casefold())
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+@lru_cache(maxsize=8192)
+def _variants(word: str) -> frozenset[str]:
+    """The word and its possible singular forms ("glasses" gives glasses and glass).
+
+    Words ending in ss, us or is ("glass", "bus", "iris") and words of three
+    letters or fewer are left whole. Both sides of a comparison are expanded, so
+    "movie" meets "movies" and "story" meets "stories".
+    """
+    forms = {word}
+    if len(word) <= 3 or word.endswith(_NO_PLURAL_ENDINGS):
+        return frozenset(forms)
+    if word.endswith("ies") and len(word) > 4:
+        forms.add(word[:-3] + "y")
+    if word.endswith("es") and word[:-2].endswith(_SIBILANT_ENDINGS):
+        forms.add(word[:-2])
+    if word.endswith("s"):
+        forms.add(word[:-1])
+    return frozenset(forms)
+
+
 def _reason(words: list[str], photo: PhotoHit) -> list[str]:
-    # Newline between entries, so a multi-word tag cannot match across two tags.
-    text = "\n".join([*photo.tags, photo.description]).lower()
-    found = [w for w in words if re.search(rf"(?<!\w){re.escape(w)}(?!\w)", text)]
-    return found[:MAX_REASON_WORDS] or [FALLBACK_REASON]
+    """Song tags (or the significant words of them) that the photo's text also holds."""
+    if not words:
+        return [FALLBACK_REASON]
+    # One pass over the photo text per call. Each photo tag and the description are
+    # separate segments, so a multi-word tag cannot match across two of them.
+    segments = [" ".join(_plain(t) for t in _tokens(s)) for s in (*photo.tags, photo.description)]
+    haystack = " " + " | ".join(segments) + " "
+    raw_words = {token for segment in segments for token in segment.split()}
+    photo_words: set[str] = set()  # the photo's words plus their singular forms
+    for token in raw_words:
+        photo_words |= _variants(token)
+
+    found: dict[str, None] = {}
+    for tag in words:
+        tag_tokens = _tokens(tag)
+        if not tag_tokens:
+            continue
+        phrase = " ".join(_plain(t) for t in tag_tokens)
+        if f" {phrase} " in haystack:  # the whole tag is in the photo text
+            found.setdefault(tag)
+            continue
+        for token in tag_tokens:
+            if len(token) < MIN_REASON_WORD_LENGTH or token in STOP_WORDS:
+                continue
+            forms = [token, *sorted(_variants(token) - {token})]
+            # Report the form the photo itself uses ("blankets" -> "blanket"), else the tag's.
+            shown = next((f for f in forms if _plain(f) in raw_words), None)
+            if shown is not None:
+                found.setdefault(shown)
+            elif any(_plain(f) in photo_words for f in forms):
+                found.setdefault(token)
+    return list(found)[:MAX_REASON_WORDS] or [FALLBACK_REASON]
 
 
 def match_song(
